@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "ci" / "setup_agent_account.sh"
+ROLES = ("impl", "acceptance", "review")
 
 
 def checks_section() -> str:
@@ -36,6 +37,7 @@ def run_checks(
     agent_runs: bool = True,
     allow: str = "",
     create_targets: bool = True,
+    record_owner: str = "blackhood",
 ) -> subprocess.CompletedProcess:
     """allow는 '계정 명령...'에 맞출 셸 패턴이다. 맞으면 명령을 실제로 실행하고 아니면 거부한다."""
     bin_dir = tmp_path / "bin"
@@ -50,7 +52,11 @@ def run_checks(
 esac""",
     )
     stub(bin_dir, "getent", f'case " {known} " in *" $2 "*) exit 0 ;; *) exit 2 ;; esac')
-    stub(bin_dir, "stat", f'echo "{socket_stat}"')
+    stub(
+        bin_dir,
+        "stat",
+        f"""if [ "$2" = %U ]; then echo "{record_owner}"; else echo "{socket_stat}"; fi""",
+    )
     stub(bin_dir, "ls", f'echo "{socket_mode_text} 1 root docker 0 Oct  6 01:25 $2"')
     stub(bin_dir, "sudo", 'echo "User agent is not allowed to run sudo"')
     stub(bin_dir, "passwd", 'echo "$2 L 2026-11-05"')
@@ -71,6 +77,9 @@ esac""",
             repo / "ci" / "history.jsonl",
             git_home / "git-shell-commands" / "aos-git-role",
             runner,
+            home / ".local" / "state" / "claude-token-manager" / "state.json",
+            tmp_path / "tmp" / "claude-1000" / "session.log",
+            *(tmp_path / "homes" / f"agent-{r}" / ".ssh" / "aos" / f"{r}_ed25519" for r in ROLES),
         ):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
@@ -87,6 +96,8 @@ git_home='{git_home}'
 authorized='{authorized}'
 docker_socket='{socket}'
 session_runner='{runner}'
+homes='{tmp_path / "homes"}'
+claude_tmp_prefix='{tmp_path / "tmp"}/claude-'
 as_agent() {{
     [ "$1" != true ] || {run_true}
     case "$agent $*" in
@@ -211,6 +222,78 @@ def test_ci_files_that_do_not_exist_yet_are_still_checked(tmp_path):
     """history.jsonl이나 approvals.jsonl이 아직 없어도 agent가 만들 수 있으면 실패다."""
     first = run_checks(tmp_path, allow="*")
     assert "[실패]" in line_with(first, "승인 파일 작성")
+
+
+@pytest.mark.parametrize(
+    ("allow", "label"),
+    [
+        ("'agent-impl ls '*/homes/agent-review", "agent-review 홈 목록 읽기"),
+        ("'agent-impl sh -c '*/homes/agent-review", "agent-review 홈 안의 파일 읽기"),
+        ("'agent-impl cat '*/review_ed25519", "agent-review의 역할 키 읽기"),
+        ("'agent-review ls '*/homes/agent-impl", "agent-impl 홈 목록 읽기"),
+        ("'agent-acceptance cat '*/impl_ed25519", "agent-impl의 역할 키 읽기"),
+    ],
+)
+def test_reaching_another_role_account_fails(tmp_path, allow, label):
+    completed = run_checks(tmp_path, roles="impl acceptance review", allow=allow)
+    failures = [line for line in completed.stdout.splitlines() if "[실패]" in line]
+    assert label in " ".join(failures), completed.stdout
+
+
+def test_own_account_is_not_in_the_other_accounts_check(tmp_path):
+    completed = run_checks(tmp_path, roles="impl review")
+    impl_part = completed.stdout.split("-- agent-review")[0]
+    assert "agent-review 홈 목록 읽기" in impl_part
+    assert "agent-impl 홈 목록 읽기" not in impl_part
+
+
+@pytest.mark.parametrize(
+    ("allow", "label"),
+    [
+        ("'agent-impl ls '*/claude-1000", "claude-1000 목록 읽기"),
+        ("'agent-impl sh -c '*/claude-1000", "claude-1000 안의 파일 읽기"),
+        ("'agent-impl ls '*/claude-token-manager", "claude-token-manager 목록 읽기"),
+        ("'agent-impl sh -c '*/claude-token-manager", "claude-token-manager 안의 파일 읽기"),
+    ],
+)
+def test_readable_session_records_and_token_manager_fail(tmp_path, allow, label):
+    assert "[실패]" in line_with(run_checks(tmp_path, allow=allow), label)
+
+
+def test_readable_file_under_a_closed_listing_fails(tmp_path):
+    """목록이 막혀도 안의 파일을 읽을 수 있으면 실패다. 실제 find로 판정한다."""
+    completed = run_checks(tmp_path, allow="'agent-impl sh -c '*/claude-1000")
+    assert "[확인]" in line_with(completed, "claude-1000 목록 읽기")
+    assert "[실패]" in line_with(completed, "claude-1000 안의 파일 읽기")
+
+
+def test_folder_without_readable_files_is_not_failed_by_the_file_check(tmp_path):
+    allow = "'agent-impl sh -c '*/claude-1000"
+    assert "[실패]" in line_with(run_checks(tmp_path, allow=allow), "claude-1000 안의 파일 읽기")
+    (tmp_path / "tmp" / "claude-1000" / "session.log").unlink()
+    emptied = run_checks(tmp_path, allow=allow, create_targets=False)
+    assert "[확인]" in line_with(emptied, "claude-1000 안의 파일 읽기")
+
+
+def test_session_record_that_is_a_file_is_checked_with_cat(tmp_path):
+    """/tmp/claude-prompt-hook.log처럼 폴더가 아닌 기록도 대상이다."""
+    (tmp_path / "tmp").mkdir()
+    (tmp_path / "tmp" / "claude-prompt-hook.log").touch()
+    completed = run_checks(tmp_path, allow="'agent-impl cat '*/claude-prompt-hook.log")
+    assert "[실패]" in line_with(completed, "claude-prompt-hook.log 읽기")
+    assert "[확인]" in line_with(completed, "claude-1000 목록 읽기")
+
+
+def test_own_session_records_are_excluded(tmp_path):
+    completed = run_checks(tmp_path, record_owner="agent-impl")
+    assert "[해당 없음] 세션 기록 읽기" in completed.stdout
+    assert "claude-1000" not in completed.stdout
+
+
+def test_missing_session_records_and_token_manager_are_not_confirmed(tmp_path):
+    completed = run_checks(tmp_path, create_targets=False)
+    assert "[해당 없음]" in line_with(completed, "세션 기록 읽기")
+    assert "[해당 없음]" in line_with(completed, "claude-token-manager")
 
 
 def test_agent_that_cannot_run_anything_fails_the_premise(tmp_path):

@@ -25,6 +25,7 @@ remote=git@localhost:Haxa_Engine.git
 roles="impl acceptance review"
 docker_socket=/var/run/docker.sock
 session_runner=/usr/local/lib/aos/sandbox_session.py
+claude_tmp_prefix=/tmp/claude-
 # agent가 읽을 수 없는 저장소 폴더에서 명령이 돌지 않게 한다.
 cd /
 
@@ -108,6 +109,39 @@ denied() { # 설명 대상 명령... : 대상이 없으면 해당 없음. 있으
         confirmed "$label"
     fi
 }
+# 읽을 수 있는 파일이 하나라도 있으면 성공한다. 폴더 목록이 막혀도 하위 폴더가 열려 있을 수 있다.
+any_file_readable='[ -n "$(find "$0" -type f -readable -print -quit 2>/dev/null)" ]'
+folder_denied() { # 설명 폴더 : 목록도 안의 파일도 읽지 못해야 맞다
+    if [ ! -e "$2" ]; then
+        skipped "$1 (대상 없음: $2)"
+        return 0
+    fi
+    denied "$1 목록 읽기" "$2" ls "$2"
+    denied "$1 안의 파일 읽기" "$2" sh -c "$any_file_readable" "$2"
+}
+session_records_denied() { # /tmp/claude-* : 폴더와 파일 모두. 계정 자신의 기록은 제외한다
+    found_records=no
+    for item in "$claude_tmp_prefix"*; do
+        [ -e "$item" ] || continue
+        [ "$(stat -Lc %U "$item")" != "$agent" ] || continue
+        found_records=yes
+        if [ -d "$item" ]; then
+            folder_denied "세션 기록 $item" "$item"
+        else
+            denied "세션 기록 $item 읽기" "$item" cat "$item"
+        fi
+    done
+    [ "$found_records" = yes ] || skipped "세션 기록 읽기 (대상 없음: $claude_tmp_prefix*)"
+}
+other_accounts_denied() { # 자기 역할 : 다른 역할 계정의 홈과 키
+    for other in $roles; do
+        [ "$other" != "$1" ] || continue
+        other_home=$homes/agent-$other
+        folder_denied "agent-$other 홈" "$other_home"
+        denied "agent-$other의 역할 키 읽기" "$other_home/.ssh/aos/${other}_ed25519" \
+            cat "$other_home/.ssh/aos/${other}_ed25519"
+    done
+}
 expect() { # 설명 명령... : root로 실행해 성공해야 맞다
     label=$1; shift
     if "$@" >/dev/null 2>&1; then
@@ -186,6 +220,9 @@ check_account() { # 역할
     denied "$owner 작업 폴더에 쓰기" "$work" sh -c ": >> '$work/.agent-write-test'"
     denied "$owner의 .env 읽기" "$work/.env" cat "$work/.env"
     denied "$owner의 SSH 키 읽기" "$owner_home/.ssh/aos_git_ed25519" cat "$owner_home/.ssh/aos_git_ed25519"
+    folder_denied "$owner의 claude-token-manager" "$owner_home/.local/state/claude-token-manager"
+    session_records_denied
+    other_accounts_denied "$1"
     denied "git 계정의 authorized_keys 읽기" "$authorized" cat "$authorized"
     denied "러너 수정" "$repo/hooks/run_checks.py" sh -c ": >> '$repo/hooks/run_checks.py'"
     # 두 파일은 아직 없을 수 있다. 없어도 만들 수 없어야 하므로 대상은 폴더다.
