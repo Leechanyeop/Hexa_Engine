@@ -98,8 +98,7 @@ def test_counts_skip_and_xfail_separately(project, record_dir):
         '@pytest.mark.skip(reason="x")\ndef test_skip():\n    assert True\n\n\n'
         '@pytest.mark.xfail(reason="x")\ndef test_xfail():\n    assert False\n',
     )
-    steps, overall = run(project, record_dir)
-    assert overall == "pass"
+    steps, _overall = run(project, record_dir)
     assert (steps["L2"].passed, steps["L2"].skipped, steps["L2"].xfailed) == (1, 1, 1)
 
 
@@ -121,6 +120,142 @@ def test_secrets_are_not_passed_to_tests(project, record_dir, monkeypatch):
     )
     steps, _overall = run(project, record_dir)
     assert steps["L1"].status == "pass"
+
+
+APP_SOURCE = """
+def start():
+    return "started"
+
+
+READY = start()
+
+
+def work():
+    return 2
+
+
+class Service:
+    def run(self):
+        return 3
+
+
+async def run_async():
+    return 4
+"""
+
+
+@pytest.fixture
+def app_project(project: Path) -> Path:
+    write(project, "app/__init__.py")
+    write(project, "app/core.py", APP_SOURCE)
+    return project
+
+
+def test_behavior_test_fails_on_stub_so_l2_passes(app_project, record_dir):
+    write(
+        app_project,
+        "tests/acceptance/test_spec.py",
+        "from app.core import Service, work\n\n\n"
+        "def test_work():\n    assert work() == 2\n\n\n"
+        "def test_service():\n    assert Service().run() == 3\n",
+    )
+    steps, overall = run(app_project, record_dir)
+    assert steps["L2"].status == "pass"
+    assert steps["L2"].no_power == []
+    assert overall == "pass"
+
+
+def test_structure_test_passes_on_stub_so_l2_is_not_accepted(app_project, record_dir):
+    write(
+        app_project,
+        "tests/acceptance/test_spec.py",
+        "from app.core import Service, work\n\n\n"
+        "def test_work():\n    assert work() == 2\n\n\n"
+        "def test_shape():\n    assert callable(Service().run)\n",
+    )
+    steps, overall = run(app_project, record_dir)
+    assert steps["L2"].status == "no_power"
+    assert [test.rsplit("::", 1)[1] for test in steps["L2"].no_power] == ["test_shape"]
+    assert steps["L2"].failed == 0
+    assert overall == "fail"
+
+
+def test_function_run_at_startup_is_kept_on_stub(app_project, record_dir):
+    write(
+        app_project,
+        "tests/acceptance/test_spec.py",
+        "from app.core import READY\n\n\ndef test_ready():\n    assert READY == 'started'\n",
+    )
+    steps, _overall = run(app_project, record_dir)
+    assert steps["L2"].status == "no_power"
+    assert any(kept.startswith("app/core.py:") for kept in steps["L2"].stub_kept)
+
+
+def test_test_skipped_on_stub_has_no_power(app_project, record_dir):
+    write(
+        app_project,
+        "tests/acceptance/test_spec.py",
+        "import pytest\n\nfrom app.core import work\n\n\n"
+        "def test_work():\n"
+        "    try:\n        value = work()\n"
+        "    except NotImplementedError:\n        pytest.skip('없음')\n"
+        "    assert value == 2\n",
+    )
+    steps, _overall = run(app_project, record_dir)
+    assert steps["L2"].status == "no_power"
+
+
+def test_module_level_call_failing_on_stub_counts_as_failure(app_project, record_dir):
+    write(
+        app_project,
+        "tests/acceptance/test_spec.py",
+        "from app.core import work\n\nVALUE = work()\n\n\ndef test_value():\n"
+        "    assert VALUE == 2\n",
+    )
+    steps, _overall = run(app_project, record_dir)
+    assert steps["L2"].status == "pass"
+
+
+def test_declaration_dirs_are_not_stubbed(app_project, record_dir):
+    write(app_project, "app/models/__init__.py", "def column():\n    return 'id'\n")
+    write(
+        app_project,
+        "tests/acceptance/test_spec.py",
+        "from app.models import column\n\n\ndef test_column():\n    assert column() == 'id'\n",
+    )
+    steps, _overall = run(app_project, record_dir)
+    assert steps["L2"].status == "no_power"
+
+
+def test_stub_failure_is_not_reported_as_pass(app_project, record_dir):
+    write(app_project, "tests/acceptance/test_spec.py", PASSING_TEST)
+    write(app_project, "app/broken.py", "raise RuntimeError('import 실패')\n")
+    with pytest.raises(RuntimeError, match="시작 함수 추적"):
+        ci.run_checks(app_project, record_dir, sys.executable)
+
+
+def test_format_summary_lists_tests_without_power():
+    summary = {
+        "ref": "r",
+        "sha": "a" * 40,
+        "overall": "fail",
+        "record_dir": "x",
+        "steps": [
+            {
+                "level": "L2",
+                "name": "acceptance",
+                "status": "no_power",
+                "exit_code": 0,
+                "passed": 1,
+                "failed": 0,
+                "skipped": 0,
+                "xfailed": 0,
+                "no_power": ["t::a"],
+            }
+        ],
+    }
+    text = ci.format_summary(summary)
+    assert "검증력 없음 1개" in text and "t::a" in text
 
 
 def git(*args: str, cwd: Path) -> str:

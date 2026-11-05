@@ -3,15 +3,17 @@
 서버 bare 저장소의 post-receive hook이 설치된 사본을 실행한다. 표준 라이브러리만 쓴다.
 """
 
+import ast
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import xml.etree.ElementTree as ET
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -20,18 +22,52 @@ ZERO_SHA = "0" * 40
 # 비밀값이 테스트로 넘어가지 않도록 허용한 변수만 전달한다.
 ENV_ALLOWLIST = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
 
+STUB_BODY = 'raise NotImplementedError("ci stub")'
+# 선언은 비우지 않는다. 컬럼이나 스키마 모양만 보는 테스트를 검증력 없음으로 드러내기 위해서다.
+STUB_KEEP_DIRS = ("app/models/", "app/schemas/")
+# 앱 시작과 마이그레이션에 쓰이는 함수를 찾는다. 이 함수까지 비우면 모든 테스트가 준비 단계에서
+# 실패해 동작을 검증하지 않는 테스트도 검증력이 있는 것처럼 보인다.
+TRACE_STARTUP = """
+import importlib, json, pkgutil, sys
+from pathlib import Path
+
+root, output = Path(sys.argv[1]).resolve(), sys.argv[2]
+seen = set()
+
+def profile(frame, event, _arg):
+    if event == "call":
+        path = Path(frame.f_code.co_filename)
+        if path.is_relative_to(root):
+            seen.add((path.relative_to(root).as_posix(), frame.f_code.co_firstlineno))
+
+sys.path.insert(0, str(root))
+sys.setprofile(profile)
+if (root / "app").is_dir():
+    import app
+    for module in pkgutil.walk_packages(app.__path__, "app."):
+        importlib.import_module(module.name)
+if (root / "alembic.ini").exists():
+    from alembic import command
+    from alembic.config import Config
+    command.upgrade(Config(str(root / "alembic.ini")), "head")
+sys.setprofile(None)
+Path(output).write_text(json.dumps(sorted(seen)))
+"""
+
 
 @dataclass
 class StepResult:
     level: str
     name: str
-    status: str  # pass, fail, empty(인수 테스트 없음)
+    status: str  # pass, fail, empty(인수 테스트 없음), no_power(스텁에서도 통과하는 테스트 있음)
     exit_code: int | None = None
     passed: int = 0
     failed: int = 0
     skipped: int = 0
     xfailed: int = 0
     log: str | None = None
+    no_power: list[str] = field(default_factory=list)
+    stub_kept: list[str] = field(default_factory=list)
 
 
 def clean_env() -> dict[str, str]:
@@ -46,30 +82,38 @@ def has_acceptance_tests(root: Path) -> bool:
     )
 
 
-def junit_counts(path: Path) -> dict[str, int]:
-    counts = {"passed": 0, "failed": 0, "skipped": 0, "xfailed": 0}
+def junit_outcomes(path: Path) -> dict[str, str]:
+    outcomes: dict[str, str] = {}
     if not path.exists():
-        return counts
+        return outcomes
     for case in ET.parse(path).getroot().iter("testcase"):
         skipped = case.find("skipped")
         if case.find("failure") is not None or case.find("error") is not None:
-            counts["failed"] += 1
+            outcome = "failed"
         elif skipped is None:
-            counts["passed"] += 1
+            outcome = "passed"
         elif skipped.get("type") == "pytest.xfail":
-            counts["xfailed"] += 1
+            outcome = "xfailed"
         else:
-            counts["skipped"] += 1
+            outcome = "skipped"
+        outcomes[f"{case.get('classname')}::{case.get('name')}"] = outcome
+    return outcomes
+
+
+def junit_counts(path: Path) -> dict[str, int]:
+    counts = {"passed": 0, "failed": 0, "skipped": 0, "xfailed": 0}
+    for outcome in junit_outcomes(path).values():
+        counts[outcome] += 1
     return counts
 
 
-def _run(command: list[str], cwd: Path, log: Path) -> int:
+def _run(command: list[str], cwd: Path, log: Path, extra_env: dict[str, str] | None = None) -> int:
     with log.open("w") as output:
         try:
             completed = subprocess.run(
                 command,
                 cwd=cwd,
-                env=clean_env(),
+                env={**clean_env(), **(extra_env or {})},
                 stdin=subprocess.DEVNULL,
                 stdout=output,
                 stderr=subprocess.STDOUT,
@@ -98,6 +142,90 @@ def _run_pytest(
     )
 
 
+class _Stubber(ast.NodeTransformer):
+    def __init__(self, path: str, keep: set[tuple[str, int]]) -> None:
+        self.path = path
+        self.keep = keep
+
+    def _stub(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> ast.AST:
+        first_line = min([node.lineno, *(item.lineno for item in node.decorator_list)])
+        if (self.path, first_line) in self.keep:
+            return self.generic_visit(node)
+        node.body = ast.parse(STUB_BODY).body
+        return node
+
+    visit_FunctionDef = _stub
+    visit_AsyncFunctionDef = _stub
+
+
+def stub_functions(root: Path, directory: str, keep: set[tuple[str, int]]) -> None:
+    """함수 본문을 예외로 바꾼다. 모듈과 클래스 구조, 시그니처는 그대로 둔다."""
+    for path in sorted((root / directory).rglob("*.py")):
+        relative = path.relative_to(root).as_posix()
+        if relative.startswith(STUB_KEEP_DIRS):
+            continue
+        tree = _Stubber(relative, keep).visit(ast.parse(path.read_text()))
+        path.write_text(ast.unparse(tree))
+
+
+def _surviving_tests(root: Path, name: str, python: str, record_dir: Path) -> set[str]:
+    """스텁에서 실패하지 않은 테스트. 건너뜀과 xfail도 스텁을 잡아내지 못한 것으로 본다."""
+    junit = record_dir / f"{name}.xml"
+    exit_code = _run(
+        [
+            python,
+            "-m",
+            "pytest",
+            "tests/acceptance",
+            "-q",
+            "--continue-on-collection-errors",
+            f"--junitxml={junit}",
+        ],
+        root,
+        record_dir / f"{name}.log",
+    )
+    if exit_code not in (0, 1):
+        raise RuntimeError(f"스텁 검사 실패: {name} 종료 코드 {exit_code}")
+    return {test for test, outcome in junit_outcomes(junit).items() if outcome != "failed"}
+
+
+def run_stub_check(
+    workdir: Path, record_dir: Path, python: str, passed: set[str]
+) -> tuple[list[str], list[str]]:
+    """실제 구현에서 통과한 테스트 중 두 스텁 모두에서 실패하지 않은 테스트를 찾는다.
+
+    앱 스텁은 동작만 비우고 시작과 마이그레이션은 유지해 API 테스트를 가려내고,
+    마이그레이션 스텁은 앱을 유지한 채 스키마 생성만 비워 스키마 테스트를 가려낸다.
+    """
+    ignore = shutil.ignore_patterns(".venv", ".git", "__pycache__", ".pytest_cache", ".ruff_cache")
+    with tempfile.TemporaryDirectory(prefix="aos-ci-stub-") as tmp:
+        app_stub = Path(tmp) / "app_stub"
+        shutil.copytree(workdir, app_stub, ignore=ignore)
+        migration_stub = Path(tmp) / "migration_stub"
+        shutil.copytree(workdir, migration_stub, ignore=ignore)
+
+        trace = Path(tmp) / "startup.json"
+        exit_code = _run(
+            [python, "-c", TRACE_STARTUP, str(app_stub), str(trace)],
+            app_stub,
+            record_dir / "stub_trace.log",
+            {"DATABASE_URL": f"sqlite:///{tmp}/trace.db"},
+        )
+        if exit_code != 0:
+            raise RuntimeError(f"스텁 검사 실패: 시작 함수 추적 종료 코드 {exit_code}")
+        keep = {(path, line) for path, line in json.loads(trace.read_text())}
+
+        if (app_stub / "app").is_dir():
+            stub_functions(app_stub, "app", keep)
+        survived = _surviving_tests(app_stub, "stub_app", python, record_dir)
+        if (migration_stub / "migrations" / "versions").is_dir():
+            stub_functions(migration_stub, "migrations/versions", set())
+        survived &= _surviving_tests(migration_stub, "stub_migrations", python, record_dir)
+
+    kept = sorted(f"{path}:{line}" for path, line in keep if path.startswith("app/") and line > 1)
+    return sorted(passed & survived), kept
+
+
 def run_checks(workdir: Path, record_dir: Path, python: str) -> list[StepResult]:
     ruff_exit = _run([python, "-m", "ruff", "check", "."], workdir, record_dir / "ruff.log")
     steps = [
@@ -118,9 +246,18 @@ def run_checks(workdir: Path, record_dir: Path, python: str) -> list[StepResult]
         ),
     ]
     if has_acceptance_tests(workdir):
-        steps.append(
-            _run_pytest("L2", "acceptance", ["tests/acceptance"], python, workdir, record_dir)
+        acceptance = _run_pytest(
+            "L2", "acceptance", ["tests/acceptance"], python, workdir, record_dir
         )
+        if acceptance.passed:
+            outcomes = junit_outcomes(record_dir / "acceptance.xml")
+            passed = {test for test, outcome in outcomes.items() if outcome == "passed"}
+            acceptance.no_power, acceptance.stub_kept = run_stub_check(
+                workdir, record_dir, python, passed
+            )
+            if acceptance.no_power and acceptance.status == "pass":
+                acceptance.status = "no_power"
+        steps.append(acceptance)
     else:
         steps.append(StepResult(level="L2", name="acceptance", status="empty"))
     return steps
@@ -213,6 +350,10 @@ def format_summary(summary: dict) -> str:
                 f"건너뜀 {step['skipped']}, xfail {step['xfailed']}"
             )
         lines.append(f"  {step['level']} {step['name']:<10} {step['status']:<5} {detail}")
+        if step["no_power"]:
+            count = len(step["no_power"])
+            lines.append(f"     검증력 없음 {count}개 (스텁에서도 통과, L2 통과로 인정 안 함)")
+            lines.extend(f"       {test}" for test in step["no_power"][:10])
     lines.append(f"  기록: {summary['record_dir']}")
     return "\n".join(lines)
 
