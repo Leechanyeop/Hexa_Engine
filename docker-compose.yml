@@ -1,0 +1,36 @@
+# 프로젝트 이름은 .env의 COMPOSE_PROJECT_NAME으로 덮어쓴다 (운영: aos)
+name: aos-dev
+
+services:
+  aos:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    restart: ${AOS_RESTART:-no}
+    user: "${AOS_UID:-1000}:${AOS_GID:-1000}"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: sqlite:////data/aos.db
+      VAULT_PATH: /vault
+    ports:
+      - "127.0.0.1:${AOS_PORT:-8020}:8000"
+    volumes:
+      - ./data:/data
+      - ${VAULT_HOST_PATH:-./vault-test}:/vault
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health', timeout=3)
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
