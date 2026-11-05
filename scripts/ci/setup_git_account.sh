@@ -49,10 +49,13 @@ rm -rf "$installer"
 # 기록을 읽을 수는 있어야 한다. 쓰기는 git 계정만 가능하다.
 chmod -R a+rX,go-w "$repo" "$test_repo"
 
-echo "== 4. push 전용 SSH 키"
-[ -e "$key" ] || as_owner ssh-keygen -q -t ed25519 -N '' -C aos-git-push -f "$key"
+echo "== 4. 역할 고정 명령과 사용자 전용 SSH 키 (역할: owner)"
+install -d -m 755 -o root -g root "$git_home/git-shell-commands"
+install -m 755 -o root -g root "$script_dir/git-role" "$git_home/git-shell-commands/aos-git-role"
+[ -e "$key" ] || as_owner ssh-keygen -q -t ed25519 -N '' -C aos-git-owner -f "$key"
 install -d -m 700 -o git -g git "$git_home/.ssh"
-printf 'restrict %s\n' "$(cat "$key.pub")" > "$git_home/.ssh/authorized_keys"
+printf 'command="aos-git-role owner",restrict %s\n' "$(cat "$key.pub")" \
+    > "$git_home/.ssh/authorized_keys"
 chown git:git "$git_home/.ssh/authorized_keys"
 chmod 600 "$git_home/.ssh/authorized_keys"
 config=$owner_home/.ssh/config
@@ -61,7 +64,7 @@ if ! as_owner grep -qs 'user git' "$config"; then
         | as_owner tee -a "$config" >/dev/null
     chmod 600 "$config"
 fi
-as_owner sh -c 'ssh-keygen -F localhost >/dev/null || ssh-keyscan -H localhost >> ~/.ssh/known_hosts 2>/dev/null'
+as_owner sh -c 'ssh-keygen -F localhost >/dev/null 2>&1 || ssh-keyscan -H localhost >> ~/.ssh/known_hosts 2>/dev/null'
 
 echo "== 5. SSH 접속 확인 후 remote 변경"
 as_owner git ls-remote git@localhost:Haxa_Engine.git >/dev/null

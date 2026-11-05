@@ -1,0 +1,23 @@
+#!/bin/sh
+# authorized_keys의 command=로만 실행한다. 키의 역할을 hook에 넘기고 git 전송 명령만 허용한다.
+# 설치 위치: /home/git/git-shell-commands/aos-git-role (root 소유)
+# git 계정의 로그인 셸 git-shell은 이 폴더의 명령만 실행한다.
+# 역할 값은 이 인자로만 정해지므로 SSH 클라이언트가 환경 변수로 바꿀 수 없다.
+case "${1:-}" in
+    owner | impl | acceptance | review) ;;
+    *)
+        echo "알 수 없는 역할: ${1:-}" >&2
+        exit 1
+        ;;
+esac
+# 다른 역할로 이 명령을 다시 부르는 요청도 여기서 막힌다.
+case "${SSH_ORIGINAL_COMMAND:-}" in
+    "git-receive-pack "* | "git-upload-pack "* | "git receive-pack "* | "git upload-pack "*) ;;
+    *)
+        echo "git push와 fetch만 허용합니다" >&2
+        exit 1
+        ;;
+esac
+AOS_PUSH_ROLE=$1
+export AOS_PUSH_ROLE
+exec /usr/bin/git-shell -c "$SSH_ORIGINAL_COMMAND"

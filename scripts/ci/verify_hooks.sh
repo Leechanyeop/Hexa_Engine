@@ -25,6 +25,8 @@ check() { # 설명 기대값(ok|reject) 명령...
 approve() {
     if [ "$mode" = sudo ]; then sudo -u git -H "$repo/hooks/approve" "$@"; else "$repo/hooks/approve" "$@"; fi
 }
+# 로컬 경로 push에는 SSH 역할이 없다. hook이 역할 없는 push를 거부하므로 사용자 역할로 시험한다.
+[ "$mode" = sudo ] || { AOS_PUSH_ROLE=owner; export AOS_PUSH_ROLE; }
 
 git clone -q "$(git rev-parse --show-toplevel)" "$work/w"
 cd "$work/w" || exit 1

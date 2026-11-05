@@ -743,6 +743,55 @@ def test_main_refuses_approval_without_reason_when_l2_is_missing(tmp_path):
     assert "--no-l2" in ci.check_main_push(repo, [main_line(sha)])[0]
 
 
+@pytest.mark.parametrize(
+    ("role", "ref", "allowed"),
+    [
+        ("acceptance", "refs/heads/acceptance/a", True),
+        ("acceptance", "refs/heads/review/a", False),
+        ("acceptance", "refs/heads/work", False),
+        ("acceptance", "refs/heads/main", False),
+        ("acceptance", "refs/heads/acceptance", False),
+        ("acceptance", "refs/tags/acceptance/a", False),
+        ("review", "refs/heads/review/a", True),
+        ("review", "refs/heads/acceptance/a", False),
+        ("review", "refs/heads/work", False),
+        ("review", "refs/heads/main", False),
+        ("impl", "refs/heads/work", True),
+        ("impl", "refs/heads/main", True),
+        ("impl", "refs/heads/acceptance/a", False),
+        ("impl", "refs/heads/review/a", False),
+        ("impl", "refs/tags/v1", False),
+        ("impl", "refs/notes/commits", False),
+        ("owner", "refs/heads/work", True),
+        ("owner", "refs/heads/main", True),
+        ("owner", "refs/heads/acceptance/a", False),
+        ("owner", "refs/heads/review/a", False),
+        (None, "refs/heads/work", False),
+        ("", "refs/heads/work", False),
+        ("root", "refs/heads/work", False),
+    ],
+)
+def test_push_role_limits_refs(role, ref, allowed):
+    problems = ci.check_push_role(role, [main_line("a" * 40, ref)])
+    assert (problems == []) is allowed
+
+
+def test_push_role_rejects_one_bad_ref_among_many():
+    lines = [main_line("a" * 40, "refs/heads/work"), main_line("a" * 40, "refs/heads/review/x")]
+    assert len(ci.check_push_role("impl", lines)) == 1
+
+
+def test_git_role_rejects_unknown_role_and_interactive_login():
+    script = Path(__file__).resolve().parents[2] / "scripts" / "ci" / "git-role"
+    for args, env in (
+        (["root"], {"SSH_ORIGINAL_COMMAND": "git-receive-pack 'x.git'"}),
+        ([], {"SSH_ORIGINAL_COMMAND": "git-receive-pack 'x.git'"}),
+        (["impl"], {}),
+    ):
+        completed = subprocess.run(["sh", str(script), *args], env=env, capture_output=True)
+        assert completed.returncode == 1
+
+
 def test_main_push_needs_pass_record_and_approval(tmp_path):
     repo, sha = tmp_path / "server.git", "a" * 40
     repo.mkdir()

@@ -62,6 +62,15 @@ MAIN_REF = "refs/heads/main"
 # 인수 테스트는 이 브랜치에서만 바꿀 수 있다 (CLAUDE.md 세션 역할).
 ACCEPTANCE_REF_PREFIX = "refs/heads/acceptance/"
 ACCEPTANCE_PATH = "tests/acceptance"
+BRANCH_REF_PREFIX = "refs/heads/"
+# authorized_keys가 키마다 aos-git-role로 고정하는 역할. SSH 클라이언트가 바꿀 수 없다.
+ROLE_ENV = "AOS_PUSH_ROLE"
+# 이 역할의 키는 해당 브랜치에만 push하고, 다른 키는 해당 브랜치에 push하지 못한다.
+ROLE_ONLY_PREFIXES = {
+    "acceptance": ACCEPTANCE_REF_PREFIX,
+    "review": "refs/heads/review/",
+}
+GENERAL_ROLES = ("owner", "impl")
 
 # push된 설정으로 검사 범위를 줄이지 못하도록 러너의 설정을 쓴다. pyproject.toml의 [tool.ruff]와
 # 같게 유지한다.
@@ -698,6 +707,31 @@ def _approvals(repo: Path, sha: str) -> list[dict]:
     return [record for record in records if record["sha"] == sha]
 
 
+def _role_ref_problem(role: str | None, ref: str) -> str | None:
+    if role in ROLE_ONLY_PREFIXES:
+        prefix = ROLE_ONLY_PREFIXES[role]
+        return None if ref.startswith(prefix) else f"{role} 키는 {prefix}*에만 push할 수 있습니다"
+    if role not in GENERAL_ROLES:
+        return f"역할이 지정되지 않은 push입니다 (역할: {role})"
+    if not ref.startswith(BRANCH_REF_PREFIX):
+        return f"{role} 키는 브랜치에만 push할 수 있습니다"
+    for only_role, prefix in ROLE_ONLY_PREFIXES.items():
+        if ref.startswith(prefix):
+            return f"{prefix}*에는 {only_role} 키만 push할 수 있습니다"
+    return None
+
+
+def check_push_role(role: str | None, lines: list[str]) -> list[str]:
+    """이 역할의 키가 push할 수 없는 ref의 이유. 역할이 없으면 모두 거부한다."""
+    problems = []
+    for line in lines:
+        _old, _new, ref = line.split()
+        problem = _role_ref_problem(role, ref)
+        if problem:
+            problems.append(f"{ref}: {problem}")
+    return problems
+
+
 def check_main_push(repo: Path, lines: list[str]) -> list[str]:
     """main으로 가는 push를 받으면 안 되는 이유. PASS 기록과 사용자 승인이 모두 있어야 한다."""
     problems = []
@@ -781,9 +815,11 @@ def format_summary(summary: dict) -> str:
 def main() -> int:
     args = sys.argv[1:]
     if args[0] == "--pre-receive":
-        problems = check_main_push(Path(args[1]).resolve(), sys.stdin.read().splitlines())
+        lines = sys.stdin.read().splitlines()
+        problems = check_push_role(os.environ.get(ROLE_ENV), lines)
+        problems += check_main_push(Path(args[1]).resolve(), lines)
         for problem in problems:
-            print(f"[CI] main push 거부: {problem}", flush=True)
+            print(f"[CI] push 거부: {problem}", flush=True)
         return 1 if problems else 0
     if args[0] == "--approve":
         # hooks/approve가 인자 형식을 확인한다: <sha> [--no-l2 <이유>]

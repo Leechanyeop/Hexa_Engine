@@ -31,6 +31,24 @@
 - **문서 반영:** `CLAUDE.md`
 - **사용자 지시:** 2026-11-05
 
+### SSH 키마다 push 역할을 고정한다
+
+- **규칙:** `authorized_keys`의 `command="aos-git-role <역할>",restrict`가 키의 역할을 정하고, pre-receive가 역할별로 ref를 검사한다. `aos-git-role`은 `git-shell`이 실행할 수 있는 `/home/git/git-shell-commands/`에 root 소유로 둔다. git 전송 명령만 받는다. 역할이 없는 push는 거부한다.
+
+  | 키 | 위치 | push 가능 | main |
+  | --- | --- | --- | --- |
+  | `acceptance` | `agent` | `acceptance/*`만 | 불가 |
+  | `review` | `agent` | `review/*`만 | 불가 |
+  | `impl` | `agent` | 그 밖의 브랜치 | PASS와 승인이 있을 때 |
+  | `owner` | `blackhood` | 그 밖의 브랜치 | PASS와 승인이 있을 때 |
+
+- **이유:** 사용자 결정. `acceptance/` 브랜치를 이름으로만 구분하면 구현 세션이 그 이름으로 push해 D7을 지나갈 수 있었다.
+- **구현 쪽 해석 (승인 조건에 없던 세부):** "acceptance 키만 `acceptance/*`에"를 양방향으로 해석했다. acceptance·review 키는 자기 브랜치 밖으로 push하지 못하고, `owner`를 포함한 다른 키는 그 브랜치에 push하지 못한다. `owner` 키는 기존 `blackhood` 작업 폴더가 저장소를 계속 쓰기 위해 유지한다. 태그 push는 어떤 키도 허용하지 않는다.
+- **역할별 키 읽기:** 세 키가 모두 `agent` 홈에 있으므로, 세션이 다른 역할의 키를 읽지 못하는 것은 `aos-session`의 Landlock 덕분이다. clone에 기본 키를 두지 않아 `aos-session` 밖에서는 push가 실패한다.
+- **한계:** `aos-session` 없이 `agent`로 바로 연 세션은 세 키를 모두 읽고 `ssh -i`로 쓸 수 있다. 지시문과 절차로만 막는다. 세 역할이 `~/.claude`를 함께 쓰므로 세션 기록을 통해 다른 역할의 내용을 볼 수 있고 설정을 바꿀 수 있다. 역할은 ref만 제한하고 파일 내용은 제한하지 않는다(`acceptance/*`에 구현 코드를 올리는 것을 막지 않는다). 모두 막으려면 역할마다 계정을 나눠야 한다.
+- **문서 반영:** `CLAUDE.md`, README
+- **사용자 승인:** 2026-11-05 (구현 쪽 해석 제외)
+
 ### L2가 없는 커밋은 이유가 있어야 승인한다
 
 - **규칙:** `approve`는 L2가 `empty`이거나 기록에 L2 단계가 없으면 거부한다. `--no-l2 "이유"`가 있을 때만 승인하고 `approvals.jsonl`에 `no_l2_reason`으로 남긴다. 공백뿐인 이유는 거부한다. L2가 실행된 커밋에 `--no-l2`를 주면 거부한다. pre-receive도 같은 조건을 확인하므로 이유 없는 이전 승인으로는 L2 없는 커밋이 `main`에 가지 않는다.
@@ -62,7 +80,8 @@
 - **D10:** 위 계정 분리 항목의 pre-receive와 receive 설정.
 - **회귀 테스트:** `tests/regression/`은 L1과 함께 실행한다.
 - **이유:** 사용자 지시 (D7–D10 수정).
-- **한계:** `acceptance/` 브랜치는 이름으로만 구분한다. 구현 세션이 그 이름으로 push하면 D7을 지나갈 수 있다. 줄 단위 `noqa`의 남용은 잡지 못한다. `main`에 올리는 커밋의 L2가 "없음"이어도 PASS면 승인할 수 있다.
+- **한계:** 줄 단위 `noqa`의 남용은 잡지 못한다.
+- **해소 (2026-11-05):** 처음 적었던 두 한계는 위 "SSH 키마다 push 역할을 고정한다"(`acceptance/` 브랜치를 이름으로만 구분)와 "L2가 없는 커밋은 이유가 있어야 승인한다"(L2 없음 승인)로 해소한다. 두 규칙 모두 스크립트 실행 후 적용된다.
 - **문서 반영:** `CLAUDE.md`
 
 ### 작업 API 규칙 추가 (리뷰 D11–D17)
