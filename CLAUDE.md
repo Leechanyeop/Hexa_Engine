@@ -47,10 +47,13 @@
 
 - 인수 테스트가 명세와 맞지 않는다고 판단되면 구현 세션은 테스트를 고치지 않고 사용자에게 보고한다.
 - 리뷰 세션의 결함 주장에는 실패 테스트, 재현 절차, 측정값 중 하나가 반드시 따라야 한다.
+- 리뷰 세션과 공격 실험 세션은 `scripts/ci/sandbox_session.py`의 Landlock 격리 안에서 독립 clone으로만 실행한다. subagent로 실행하지 않는다. 지시문은 `docs/review-session-template.md`의 양식을 쓴다.
+- `tests/review/`의 테스트는 해당 결함을 고친 뒤 통과하면 `tests/regression/`으로 옮긴다.
 
 ### 통과 판정
 
-- 통과 여부는 세션의 보고가 아니라 CI 기록으로 판정한다. push마다 `ruff`(L0), 단위 테스트(L1), `tests/acceptance/`(L2)가 실행된다.
+- 통과 여부는 세션의 보고가 아니라 CI 기록으로 판정한다. push마다 `ruff`(L0), 단위 테스트와 `tests/regression/`(L1), `tests/acceptance/`(L2)가 실행된다.
+- `main`은 CI PASS 기록과 사용자 승인 표시가 모두 있는 커밋만 받는다. 승인 표시는 사용자가 `sudo -u git`으로 남긴다.
 - 보고할 때는 "통과했다" 대신 실행한 명령과 결과 요약(통과·실패·건너뜀 개수)을 그대로 적는다.
 - 테스트를 건너뛰거나(skip, xfail) 완료 조건을 낮추는 변경은 사용자 승인 없이 하지 않는다.
 

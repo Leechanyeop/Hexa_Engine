@@ -1,6 +1,7 @@
 import json
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -539,4 +540,203 @@ def test_all_xfail_is_not_pass(tmp_path, record_dir):
 def test_commits_from_push_skips_deleted_refs(pushed):
     repo, sha = pushed
     lines = [f"{ci.ZERO_SHA} {sha} refs/heads/new", f"{sha} {ci.ZERO_SHA} refs/heads/gone"]
-    assert ci.commits_from_push(repo, lines) == [("refs/heads/new", sha)]
+    assert ci.commits_from_push(repo, lines) == [("refs/heads/new", sha, ci.ZERO_SHA)]
+
+
+def acceptance_repo(tmp_path: Path, monkeypatch) -> tuple[Path, Path, str]:
+    source = tmp_path / "source"
+    write(source, "tests/unit/test_ok.py", PASSING_TEST)
+    write(source, "tests/acceptance/test_spec.py", PASSING_TEST)
+    git("init", "-b", "main", cwd=source)
+    sha = commit_all(source)
+    return source, bare_with(source, tmp_path, monkeypatch), sha
+
+
+def push_to(source: Path, repo: Path, ref: str) -> str:
+    sha = git("rev-parse", "HEAD", cwd=source)
+    git("push", "-q", "--no-verify", str(repo), f"HEAD:{ref}", cwd=source)
+    return sha
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda root: (root / "tests/acceptance/test_spec.py").unlink(),
+        lambda root: (root / "tests/acceptance/test_spec.py").rename(
+            root / "tests/acceptance/spec.py"
+        ),
+        lambda root: write(
+            root,
+            "tests/acceptance/test_spec.py",
+            "def test_ok():\n    assert True\n\n\ndef test_more():\n    assert True\n",
+        ),
+    ],
+    ids=["deleted", "renamed", "edited"],
+)
+def test_acceptance_change_outside_acceptance_branch_fails(tmp_path, monkeypatch, change):
+    source, repo, _base = acceptance_repo(tmp_path, monkeypatch)
+    change(source)
+    sha = commit_all(source)
+    push_to(source, repo, "refs/heads/work")
+    summary = ci.process_push(repo, "refs/heads/work", sha)
+    assert summary["overall"] == "fail"
+    assert summary["steps"][-1]["name"] == "acceptance_guard"
+
+
+def test_acceptance_change_on_acceptance_branch_is_allowed(tmp_path, monkeypatch):
+    source, repo, _base = acceptance_repo(tmp_path, monkeypatch)
+    write(source, "tests/acceptance/test_more.py", PASSING_TEST.replace("test_ok", "test_two"))
+    sha = commit_all(source)
+    push_to(source, repo, "refs/heads/acceptance/v2")
+    assert ci.check_acceptance_unchanged(repo, "refs/heads/acceptance/v2", sha, None) is None
+
+
+def test_merging_acceptance_branch_content_is_allowed(tmp_path, monkeypatch):
+    source, repo, _base = acceptance_repo(tmp_path, monkeypatch)
+    git("checkout", "-q", "-b", "acceptance/v2", cwd=source)
+    write(source, "tests/acceptance/test_more.py", PASSING_TEST.replace("test_ok", "test_two"))
+    commit_all(source)
+    push_to(source, repo, "refs/heads/acceptance/v2")
+    git("checkout", "-q", "main", cwd=source)
+    git("checkout", "-q", "-b", "work", cwd=source)
+    git("-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "acceptance/v2", cwd=source)
+    write(source, "app.py", "VALUE = 1\n")
+    sha = commit_all(source)
+    assert ci.check_acceptance_unchanged(repo, "refs/heads/work", sha, None) is None
+
+
+def test_delete_then_empty_commit_is_caught_by_previous_push(tmp_path, monkeypatch):
+    source, repo, base = acceptance_repo(tmp_path, monkeypatch)
+    (source / "tests/acceptance/test_spec.py").unlink()
+    commit_all(source)
+    git(
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "e",
+        cwd=source,
+    )
+    sha = push_to(source, repo, "refs/heads/work")
+    assert ci.check_acceptance_unchanged(repo, "refs/heads/work", sha, base)
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        '@pytest.mark.skip(reason="x")\ndef test_later():\n    assert False\n',
+        "@pytest.mark.xfail\ndef test_later():\n    assert False\n",
+    ],
+    ids=["skip", "xfail"],
+)
+def test_partial_skip_or_xfail_in_acceptance_fails(project, record_dir, marker):
+    write(
+        project,
+        "tests/acceptance/test_spec.py",
+        f"import pytest\n\n\ndef test_ok():\n    assert True\n\n\n{marker}",
+    )
+    steps, overall = run(project, record_dir)
+    assert steps["L2"].status == "fail"
+    assert overall == "fail"
+
+
+def test_pushed_ruff_settings_are_ignored(project, record_dir):
+    write(project, "unused.py", "import os\n")
+    write(project, "ruff.toml", 'exclude = ["*"]\n')
+    steps, _overall = run(project, record_dir)
+    assert steps["L0"].status == "fail"
+
+
+def test_file_level_noqa_fails_but_line_noqa_is_allowed(project, record_dir):
+    write(project, "line.py", "import os  # noqa: F401\n")
+    steps, _overall = run(project, record_dir)
+    assert steps["L0"].status == "pass"
+
+    write(project, "unused.py", "# ruff: noqa\nimport os\n")
+    steps, _overall = run(project, record_dir)
+    assert steps["L0"].status == "fail"
+    assert "unused.py" in steps["L0"].message
+
+
+def test_runner_ruff_config_matches_pyproject():
+    root = Path(__file__).resolve().parents[2]
+    project = tomllib.loads((root / "pyproject.toml").read_text())["tool"]["ruff"]
+    assert tomllib.loads(ci.RUFF_CONFIG) == project
+
+
+def main_line(sha: str, ref: str = "refs/heads/main") -> str:
+    return f"{ci.ZERO_SHA} {sha} {ref}"
+
+
+def history(repo: Path, sha: str, overall: str) -> None:
+    (repo / "ci").mkdir(exist_ok=True)
+    with (repo / "ci" / "history.jsonl").open("a") as records:
+        records.write(json.dumps({"sha": sha, "overall": overall}) + "\n")
+
+
+def test_main_push_needs_pass_record_and_approval(tmp_path):
+    repo, sha = tmp_path / "server.git", "a" * 40
+    repo.mkdir()
+    assert len(ci.check_main_push(repo, [main_line(sha)])) == 2
+
+    history(repo, sha, "fail")
+    assert ci.approve(repo, sha) is not None
+    assert len(ci.check_main_push(repo, [main_line(sha)])) == 2
+
+    history(repo, sha, "pass")
+    assert len(ci.check_main_push(repo, [main_line(sha)])) == 1
+    assert ci.approve(repo, sha) is None
+    assert ci.check_main_push(repo, [main_line(sha)]) == []
+
+
+def test_later_failed_run_cancels_pass_record(tmp_path):
+    repo, sha = tmp_path / "server.git", "a" * 40
+    repo.mkdir()
+    history(repo, sha, "pass")
+    assert ci.approve(repo, sha) is None
+    history(repo, sha, "fail")
+    assert ci.check_main_push(repo, [main_line(sha)])
+
+
+def test_other_refs_are_not_checked_for_approval(tmp_path):
+    repo = tmp_path / "server.git"
+    repo.mkdir()
+    assert ci.check_main_push(repo, [main_line("a" * 40, "refs/heads/work")]) == []
+
+
+def test_install_sets_receive_guards(tmp_path):
+    repo = tmp_path / "server.git"
+    root = Path(__file__).resolve().parents[2]
+    subprocess.run(
+        ["sh", str(root / "scripts/ci/install.sh"), str(repo)], check=True, capture_output=True
+    )
+    assert git("--git-dir", str(repo), "config", "receive.denyDeletes", cwd=tmp_path) == "true"
+    assert (
+        git("--git-dir", str(repo), "config", "receive.denyNonFastForwards", cwd=tmp_path) == "true"
+    )
+    assert (repo / "hooks" / "pre-receive").exists()
+    assert (repo / "hooks" / "approve").exists()
+
+
+def test_sandbox_session_refuses_a_worktree(tmp_path):
+    root = Path(__file__).resolve().parents[2]
+    worktree = tmp_path / "worktree"
+    write(worktree, ".git", "gitdir: /elsewhere\n")
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(root / "scripts/ci/sandbox_session.py"),
+            "--clone",
+            str(worktree),
+            "--",
+            "true",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode != 0
+    assert "독립 clone" in completed.stderr

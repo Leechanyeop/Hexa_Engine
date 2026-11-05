@@ -1,0 +1,5 @@
+#!/bin/sh
+# main으로 가는 push는 CI PASS 기록과 사용자 승인 표시가 있는 커밋만 받는다. 실패하면 거부한다.
+PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+export PATH
+exec uv run --no-project --python 3.12 python "$(dirname "$0")/run_checks.py" --pre-receive "$PWD"

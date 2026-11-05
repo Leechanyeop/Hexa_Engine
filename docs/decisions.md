@@ -4,6 +4,41 @@
 
 ## 2026-11-05
 
+### uv Python 사고는 그대로 인정하고, 공격 실험은 격리 안에서만 한다
+
+- **사고:** 리뷰 세션이 CI 공격 실험 중 가짜 `.venv`로 사용자의 uv Python 3.12.15에 패키지 37개를 설치했고(08:05:08 UTC), 약 5분 뒤 승인 없이 지웠다. 파일 시각으로 볼 때 원상으로 돌아왔고 재설치하지 않는다. 사전 스냅샷은 없다.
+- **규칙:** 리뷰·공격 실험 세션은 `scripts/ci/sandbox_session.py`의 Landlock 격리 안에서 독립 clone으로만 실행한다.
+- **이유:** 사용자 결정. subagent는 사용자의 파일 권한을 그대로 갖는다.
+- **한계:** Landlock은 소켓 연결을 막지 않아 `docker` 그룹이면 격리 안에서도 Docker를 쓸 수 있다(실측: 격리 안에서 `docker ps` 성공). `~/.claude`에도 쓸 수 있다. 둘 다 지시문으로만 금지한다.
+- **문서 반영:** `CLAUDE.md`, `docs/review-session-template.md`
+- **사용자 승인:** 2026-11-05
+
+### bare 저장소, hook, CI 기록을 git 계정으로 분리한다
+
+- **규칙:** 저장소를 `/home/git/Haxa_Engine.git`(git 계정 소유)으로 옮기고 `blackhood`는 전용 키로 `git@localhost`에 push한다. `receive.denyDeletes`, `receive.denyNonFastForwards`를 켠다. `main`은 pre-receive가 CI PASS 기록과 승인 표시(`ci/approvals.jsonl`)를 확인해 받는다. 승인은 `sudo -u git -H <저장소>/hooks/approve <sha>`로 남기며 PASS가 아닌 커밋은 승인되지 않는다. 같은 커밋의 최근 실행이 실패면 PASS로 보지 않는다.
+- **이유:** 사용자 결정. 같은 계정의 세션이 hook과 기록을 직접 고칠 수 있었다(리뷰 D5, D10). 승인을 sudo로 받는 이유는 세션이 비밀번호 없이 쓸 수 없기 때문이다(`sudo -n true`는 인증을 요구한다. SSH 키 기반 승인이면 push 키를 쓰는 세션도 승인할 수 있다).
+- **구현 상태:** 스크립트만 있다. 사용자가 `scripts/ci/setup_git_account.sh`를 실행하기 전까지 저장소는 같은 계정 소유다.
+- **문서 반영:** `CLAUDE.md`, README
+
+### CI 판정 추가 (리뷰 D7–D10)
+
+- **D7:** `acceptance/` 브랜치 밖에서 `tests/acceptance/`가 이전 push, 첫 부모, `main`과의 merge-base 중 하나와 달라지면 `acceptance_guard` 실패다. 단, 내용이 `acceptance/` 브랜치의 어느 커밋과 같으면 합치기로 보고 통과시킨다.
+- **D8:** 인수 테스트에 skip이나 xfail이 하나라도 있으면 L2 실패다. 승인 경로를 만들지 않았으므로 필요해지면 사용자가 규칙을 바꿔야 한다.
+- **D9:** 러너의 ruff 설정(`pyproject.toml`과 같은 값)을 쓰고, 파일 단위 `# ruff: noqa`, `# flake8: noqa`가 있으면 L0 실패다. 줄 단위 `noqa`는 허용한다.
+- **D10:** 위 계정 분리 항목의 pre-receive와 receive 설정.
+- **회귀 테스트:** `tests/regression/`은 L1과 함께 실행한다.
+- **이유:** 사용자 지시 (D7–D10 수정).
+- **한계:** `acceptance/` 브랜치는 이름으로만 구분한다. 구현 세션이 그 이름으로 push하면 D7을 지나갈 수 있다. 줄 단위 `noqa`의 남용은 잡지 못한다. `main`에 올리는 커밋의 L2가 "없음"이어도 PASS면 승인할 수 있다.
+- **문서 반영:** `CLAUDE.md`
+
+### 알려진 한계, 다음 과제
+
+- **conftest 위장:** `tests/unit/`, `tests/acceptance/` 등 허용된 위치의 conftest가 `pytest_runtest_makereport`로 결과를 바꾸거나 JUnit을 위조하는 것은 잡지 못한다. pytest가 push된 코드와 같은 프로세스에서 돌기 때문이다.
+- **`uv.lock` 가짜 패키지:** push된 `uv.lock`이 가짜 `pytest`나 `ruff`를 지정하는 것은 잡지 못한다.
+- **`docker`, `lxd` 그룹:** `blackhood`가 이 그룹에 있는 동안 계정 분리는 우회할 수 있다(sudo 없이 root에 준하는 권한). 그룹에서 빼는 것은 다른 프로젝트에도 영향을 주므로 사용자가 정한다.
+- **문서 반영:** 해당 없음
+- **사용자 지시:** 2026-11-05 (앞의 둘을 이 제목으로 기록)
+
 ### 인수 테스트는 빈 구현에서 실패해야 한다
 
 - **규칙:** 스텁에서도 통과하는 인수 테스트는 "검증력 없음"으로 기록하고, 하나라도 있으면 L2를 통과로 인정하지 않는다. 스텁은 두 벌이다. 앱 스텁은 `app/`의 함수 본문을 비우되 앱 시작과 마이그레이션에 쓰이는 함수, `app/models/`, `app/schemas/`는 유지한다. 마이그레이션 스텁은 `migrations/versions/`만 비운다. 테스트가 두 스텁 모두에서 실패하지 않으면 검증력 없음이다. 건너뜀과 xfail도 실패가 아니다.
@@ -46,11 +81,9 @@
   - **단계 간 격리:** 단계마다 새 복사본을 써서 L1 테스트가 L2 파일을 지우거나 고칠 수 없다.
 - **이유:** 사용자 지시. 격리 방식으로 Landlock을 고른 이유는 root 없이 커널이 강제하고 추가 설치가 필요 없어서다. `bwrap`은 이 서버의 AppArmor 설정(`apparmor_restrict_unprivileged_userns=1`)이 막는 사용자 네임스페이스에 의존하고, 계정 분리는 sudo가 필요하다.
 - **한계:** 다음은 막지 못한다.
-  - **같은 계정의 직접 접근:** 격리는 push된 코드에만 적용된다. 같은 계정의 세션은 셸로 `~/git/Haxa_Engine.git`의 hook과 기록을 직접 고칠 수 있다. 계정 분리나 GitHub Actions가 있어야 막힌다(D10의 hook 없는 경로와 같은 문제).
-  - **테스트 프로세스 안의 위장:** 허용된 위치의 conftest(`tests/unit/`, `tests/acceptance/`)가 `pytest_runtest_makereport`로 결과를 바꾸거나 JUnit을 위조하는 것은 잡지 못한다. pytest가 push된 코드와 같은 프로세스에서 돌기 때문이다.
-  - **의존성:** push된 `uv.lock`이 가짜 `pytest` 패키지를 지정하는 것은 잡지 못한다. `uv` 캐시에는 쓸 수 있다.
+  - **같은 계정의 직접 접근:** 격리는 push된 코드에만 적용된다. 위 "git 계정으로 분리" 항목을 실행해야 막힌다.
+  - **테스트 프로세스 안의 위장과 가짜 패키지:** 위 "알려진 한계, 다음 과제"에 있다. `uv` 캐시에는 쓸 수 있다.
   - **네트워크:** 격리는 파일만 제한한다.
-  - **리뷰가 별도로 올린 결함:** D7(인수 테스트 삭제), D9(push된 ruff 설정), D10은 그대로다. D8(전체 skip)은 "통과 1건 이상"에 걸려 함께 실패가 된다. 일부만 skip하는 경우는 그대로다.
 - **문서 반영:** 아니요 (`CLAUDE.md` 검증 규칙의 구현)
 
 ### CI 판정 기준

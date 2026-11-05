@@ -8,6 +8,7 @@ import ctypes
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -21,7 +22,7 @@ from pathlib import Path
 STEP_TIMEOUT_SEC = 900
 ZERO_SHA = "0" * 40
 # 비밀값이 테스트로 넘어가지 않도록 허용한 변수만 전달한다.
-ENV_ALLOWLIST = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
+ENV_ALLOWLIST = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "UV_PYTHON_INSTALL_DIR")
 # 복사하지 않는 폴더. 특히 push된 .venv는 어떤 단계에서도 쓰지 않는다.
 COPY_IGNORE = (".venv", ".git", "__pycache__", ".pytest_cache", ".ruff_cache")
 
@@ -52,8 +53,30 @@ SANDBOX_READ_ROOTS = (
 )
 SANDBOX_WRITE_ROOTS = ("/dev",)
 
-UV_PYTHON_DIR = Path.home() / ".local" / "share" / "uv" / "python"
+UV_PYTHON_DIR = Path(
+    os.environ.get("UV_PYTHON_INSTALL_DIR", Path.home() / ".local" / "share" / "uv" / "python")
+)
 UV_CACHE_DIR = Path.home() / ".cache" / "uv"
+
+MAIN_REF = "refs/heads/main"
+# 인수 테스트는 이 브랜치에서만 바꿀 수 있다 (CLAUDE.md 세션 역할).
+ACCEPTANCE_REF_PREFIX = "refs/heads/acceptance/"
+ACCEPTANCE_PATH = "tests/acceptance"
+
+# push된 설정으로 검사 범위를 줄이지 못하도록 러너의 설정을 쓴다. pyproject.toml의 [tool.ruff]와
+# 같게 유지한다.
+RUFF_CONFIG = """\
+line-length = 100
+target-version = "py312"
+extend-exclude = ["docs"]
+
+[lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[lint.per-file-ignores]
+"migrations/versions/*" = ["E501"]
+"""
+FILE_NOQA = re.compile(r"^\s*#\s*(ruff|flake8)\s*:\s*noqa\b", re.MULTILINE | re.IGNORECASE)
 
 STUB_BODY = 'raise NotImplementedError("ci stub")'
 # 선언은 비우지 않는다. 컬럼이나 스키마 모양만 보는 테스트를 검증력 없음으로 드러내기 위해서다.
@@ -104,6 +127,7 @@ class StepResult:
     stub_kept: list[str] = field(default_factory=list)
     # 파일에 선언되어 있는데 실행 결과에 없는 테스트
     missing: list[str] = field(default_factory=list)
+    message: str | None = None
 
 
 def clean_env() -> dict[str, str]:
@@ -253,9 +277,11 @@ def _run(
 
 
 def _interpreter_roots(python: str) -> tuple[Path, ...]:
-    """가상 환경과 그 기반 인터프리터."""
+    """가상 환경과 그 기반 인터프리터, uv."""
     path = Path(python)
-    return (path.parent.parent, path.resolve().parent.parent, UV_PYTHON_DIR)
+    uv = shutil.which("uv")
+    roots = (path.parent.parent, path.resolve().parent.parent, UV_PYTHON_DIR)
+    return (*roots, Path(uv).resolve()) if uv else roots
 
 
 def _run_pushed(
@@ -277,6 +303,7 @@ def _run_pushed(
             "HOME": str(scratch),
             "TMPDIR": str(scratch),
             "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            "UV_PYTHON_INSTALL_DIR": str(UV_PYTHON_DIR),
             **(extra_env or {}),
         },
     )
@@ -350,24 +377,43 @@ def _run_pytest(
     )
 
 
+def _files_with_noqa_exemption(root: Path) -> list[str]:
+    """파일 전체를 검사에서 빼는 주석이 있는 파일. 줄 단위 noqa는 허용한다."""
+    found = []
+    for path in sorted(root.rglob("*.py")):
+        relative = path.relative_to(root).as_posix()
+        if path.is_symlink() or any(part in COPY_IGNORE for part in path.parts):
+            continue
+        try:
+            if FILE_NOQA.search(path.read_text()):
+                found.append(relative)
+        except (OSError, UnicodeDecodeError):
+            continue
+    return found
+
+
 def _run_ruff(python: str, workdir: Path, record_dir: Path) -> StepResult:
     with tempfile.TemporaryDirectory(prefix="aos-ci-step-") as tmp:
         cwd, scratch = Path(tmp) / "src", Path(tmp) / "scratch"
         _copy_tree(workdir, cwd)
         scratch.mkdir()
+        config = scratch / "ruff.toml"
+        config.write_text(RUFF_CONFIG)
         exit_code = _run_pushed(
-            [python, "-P", "-m", "ruff", "check", "."],
+            [python, "-P", "-m", "ruff", "check", "--config", str(config), "."],
             python,
             cwd,
             scratch,
             record_dir / "ruff.log",
         )
+    exempted = _files_with_noqa_exemption(workdir)
     return StepResult(
         level="L0",
         name="ruff",
-        status="pass" if exit_code == 0 else "fail",
+        status="pass" if exit_code == 0 and not exempted else "fail",
         exit_code=exit_code,
         log="ruff.log",
+        message=f"파일 단위 noqa 금지: {', '.join(exempted)}" if exempted else None,
     )
 
 
@@ -488,6 +534,10 @@ def run_checks(workdir: Path, record_dir: Path, python: str) -> list[StepResult]
             )
             if acceptance.no_power and acceptance.status == "pass":
                 acceptance.status = "no_power"
+        if acceptance.skipped or acceptance.xfailed:
+            # 인수 테스트의 skip과 xfail은 사용자 승인이 필요하다. 승인 경로가 없으므로 실패다.
+            acceptance.status = "fail"
+            acceptance.message = "인수 테스트에 건너뜀 또는 xfail이 있습니다"
         steps.append(acceptance)
     else:
         steps.append(StepResult(level="L2", name="acceptance", status="empty"))
@@ -512,10 +562,47 @@ def export_commit(repo: Path, sha: str, destination: Path) -> None:
         tar.extractall(destination, filter="data")
 
 
+def _git(repo: Path, *args: str) -> str | None:
+    completed = subprocess.run(
+        ["git", "--git-dir", str(repo), *args], env=clean_env(), capture_output=True, text=True
+    )
+    return completed.stdout.strip() if completed.returncode == 0 else None
+
+
+def _acceptance_tree(repo: Path, commit: str) -> str | None:
+    return _git(repo, "rev-parse", "--verify", "-q", f"{commit}:{ACCEPTANCE_PATH}")
+
+
+def check_acceptance_unchanged(repo: Path, ref: str, sha: str, old: str | None) -> str | None:
+    """acceptance/ 브랜치 밖에서 인수 테스트가 바뀌었으면 이유를 돌려준다.
+
+    합치기를 허용하기 위해, acceptance/ 브랜치의 어느 커밋에 있던 폴더 내용과 같으면 통과시킨다.
+    """
+    if ref.startswith(ACCEPTANCE_REF_PREFIX):
+        return None
+    bases = [old] if old and old != ZERO_SHA else []
+    bases.append(_git(repo, "rev-parse", "--verify", "-q", f"{sha}^1"))
+    bases.append(_git(repo, "merge-base", MAIN_REF, sha))
+    tree = _acceptance_tree(repo, sha)
+    changed = [
+        base for base in bases if base and base != sha and _acceptance_tree(repo, base) != tree
+    ]
+    if not changed:
+        return None
+    if tree:
+        commits = _git(repo, "log", "--branches=acceptance/*", "--format=%H", "--", ACCEPTANCE_PATH)
+        if any(_acceptance_tree(repo, commit) == tree for commit in (commits or "").split()):
+            return None
+    return (
+        f"{ACCEPTANCE_PATH}가 {changed[0][:12]} 대비 바뀌었습니다 (acceptance/ 브랜치에서만 가능)"
+    )
+
+
 def prepare_env(workdir: Path, record_dir: Path) -> str:
     # venv는 커밋 밖 새 경로에 만든다. push된 .venv나 공유 인터프리터에 설치되지 않는다.
     venv = workdir.parent / "venv"
     venv.mkdir()
+    UV_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     uv = shutil.which("uv")
     exit_code = _run(
         ["uv", "sync", "--frozen", "--no-config", "--python", "3.12"],
@@ -530,7 +617,7 @@ def prepare_env(workdir: Path, record_dir: Path) -> str:
     return str(venv / "bin" / "python")
 
 
-def process_push(repo: Path, ref: str, sha: str) -> dict:
+def process_push(repo: Path, ref: str, sha: str, old: str | None = None) -> dict:
     records = repo / "ci"
     started_at = datetime.now(UTC)
     record_dir = records / "runs" / f"{started_at:%Y%m%dT%H%M%S%fZ}-{sha[:12]}"
@@ -550,6 +637,11 @@ def process_push(repo: Path, ref: str, sha: str) -> dict:
             workdir.mkdir()
             export_commit(repo, sha, workdir)
             steps = run_checks(workdir, record_dir, prepare_env(workdir, record_dir))
+        problem = check_acceptance_unchanged(repo, ref, sha, old)
+        if problem:
+            steps.append(
+                StepResult(level="L2", name="acceptance_guard", status="fail", message=problem)
+            )
         summary["steps"] = [asdict(step) for step in steps]
         summary["overall"] = overall_status(steps)
     except Exception as exc:
@@ -563,22 +655,66 @@ def process_push(repo: Path, ref: str, sha: str) -> dict:
     return summary
 
 
-def commits_from_push(repo: Path, lines: list[str]) -> list[tuple[str, str]]:
-    """post-receive 입력에서 (ref, 커밋 sha)를 뽑는다. ref 삭제와 커밋이 아닌 태그는 제외한다."""
+def commits_from_push(repo: Path, lines: list[str]) -> list[tuple[str, str, str]]:
+    """post-receive 입력에서 (ref, sha, 이전 sha)를 뽑는다. ref 삭제와 커밋이 아닌 태그는 뺀다."""
     commits = []
     for line in lines:
-        _old, new, ref = line.split()
+        old, new, ref = line.split()
         if new == ZERO_SHA:
             continue
-        resolved = subprocess.run(
-            ["git", "--git-dir", str(repo), "rev-parse", "--verify", "-q", f"{new}^{{commit}}"],
-            env=clean_env(),
-            capture_output=True,
-            text=True,
-        )
-        if resolved.returncode == 0:
-            commits.append((ref, resolved.stdout.strip()))
+        resolved = _git(repo, "rev-parse", "--verify", "-q", f"{new}^{{commit}}")
+        if resolved:
+            commits.append((ref, resolved, old))
     return commits
+
+
+def _latest_status(repo: Path, sha: str) -> str | None:
+    history = repo / "ci" / "history.jsonl"
+    if not history.exists():
+        return None
+    status = None
+    for line in history.read_text().splitlines():
+        record = json.loads(line)
+        if record.get("sha") == sha:
+            status = record.get("overall")
+    return status
+
+
+def _is_approved(repo: Path, sha: str) -> bool:
+    approvals = repo / "ci" / "approvals.jsonl"
+    if not approvals.exists():
+        return False
+    return any(json.loads(line)["sha"] == sha for line in approvals.read_text().splitlines())
+
+
+def check_main_push(repo: Path, lines: list[str]) -> list[str]:
+    """main으로 가는 push를 받으면 안 되는 이유. PASS 기록과 사용자 승인이 모두 있어야 한다."""
+    problems = []
+    for line in lines:
+        _old, new, ref = line.split()
+        if ref != MAIN_REF or new == ZERO_SHA:
+            continue
+        status = _latest_status(repo, new)
+        if status != "pass":
+            problems.append(f"{new[:12]}: CI PASS 기록이 없습니다 (최근 결과: {status})")
+        if not _is_approved(repo, new):
+            problems.append(f"{new[:12]}: 사용자 승인 표시가 없습니다")
+    return problems
+
+
+def approve(repo: Path, sha: str) -> str | None:
+    """승인 표시를 남긴다. PASS 기록이 없는 커밋은 승인하지 않고 이유를 돌려준다."""
+    status = _latest_status(repo, sha)
+    if status != "pass":
+        return f"{sha[:12]}: CI PASS 기록이 없어 승인할 수 없습니다 (최근 결과: {status})"
+    record = {
+        "sha": sha,
+        "approved_at": datetime.now(UTC).isoformat(),
+        "by": os.environ.get("SUDO_USER") or os.environ.get("USER"),
+    }
+    with (repo / "ci" / "approvals.jsonl").open("a") as approvals:
+        approvals.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return None
 
 
 def format_summary(summary: dict) -> str:
@@ -595,6 +731,10 @@ def format_summary(summary: dict) -> str:
                 f"통과 {step['passed']}, 실패 {step['failed']}, "
                 f"건너뜀 {step['skipped']}, xfail {step['xfailed']}"
             )
+        if step["name"] == "acceptance_guard":
+            detail = step["message"]
+        elif step.get("message"):
+            detail = f"{detail} ({step['message']})"
         lines.append(f"  {step['level']} {step['name']:<10} {step['status']:<5} {detail}")
         if step["no_power"]:
             count = len(step["no_power"])
@@ -608,10 +748,20 @@ def format_summary(summary: dict) -> str:
 
 
 def main() -> int:
-    repo = Path(sys.argv[1]).resolve()
-    for ref, sha in commits_from_push(repo, sys.stdin.read().splitlines()):
+    args = sys.argv[1:]
+    if args[0] == "--pre-receive":
+        problems = check_main_push(Path(args[1]).resolve(), sys.stdin.read().splitlines())
+        for problem in problems:
+            print(f"[CI] main push 거부: {problem}", flush=True)
+        return 1 if problems else 0
+    if args[0] == "--approve":
+        problem = approve(Path(args[1]).resolve(), args[2])
+        print(f"[CI] 승인 거부: {problem}" if problem else f"[CI] 승인 표시: {args[2]}", flush=True)
+        return 1 if problem else 0
+    repo = Path(args[0]).resolve()
+    for ref, sha, old in commits_from_push(repo, sys.stdin.read().splitlines()):
         print(f"[CI] {ref} {sha[:12]} 실행 중...", flush=True)
-        print(format_summary(process_push(repo, ref, sha)), flush=True)
+        print(format_summary(process_push(repo, ref, sha, old)), flush=True)
     return 0
 
 
