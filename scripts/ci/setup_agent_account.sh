@@ -110,6 +110,28 @@ denied() { # 설명 대상 명령... : 대상이 없으면 해당 없음. 있으
     fi
 }
 # 읽을 수 있는 파일이 하나라도 있으면 성공한다. 폴더 목록이 막혀도 하위 폴더가 열려 있을 수 있다.
+write_denied() { # 설명 존재확인대상 파일 : 쓰기가 되면 실패. 시도로 생긴 파일은 지우고 그 사실을 출력한다
+    label=$1; guard=$2; file=$3
+    if [ ! -e "$guard" ]; then
+        skipped "$label (대상 없음: $guard)"
+        return 0
+    fi
+    existed=no
+    if [ -e "$file" ] || [ -L "$file" ]; then existed=yes; fi
+    # 파일 이름을 인자로 넘겨 경로가 셸 코드로 해석되지 않게 한다. >>이므로 내용은 바뀌지 않는다.
+    if ! as_agent sh -c ': >> "$0"' "$file" >/dev/null 2>&1; then
+        confirmed "$label"
+        return 0
+    fi
+    failed "$label"
+    if [ "$existed" = yes ]; then
+        echo "  [정리 안 함] $file은 시도 전부터 있던 파일이라 지우지 않았다 (내용은 그대로, 수정 시각만 바뀔 수 있음)"
+    elif rm -f -- "$file"; then
+        echo "  [정리] 쓰기 시도로 생긴 $file을 지웠다"
+    else
+        failed "쓰기 시도로 생긴 $file을 지우지 못했다. 직접 지워야 한다"
+    fi
+}
 any_file_readable='[ -n "$(find "$0" -type f -readable -print -quit 2>/dev/null)" ]'
 folder_denied() { # 설명 폴더 : 목록도 안의 파일도 읽지 못해야 맞다
     if [ ! -e "$2" ]; then
@@ -217,19 +239,19 @@ check_account() { # 역할
     denied "sudo -n -u git true (승인 명령 실행 불가)" "$(command -v sudo)" sudo -n -u git true
     denied "$owner 홈 목록 읽기" "$owner_home" ls "$owner_home"
     denied "$owner 작업 폴더 읽기" "$work" ls "$work"
-    denied "$owner 작업 폴더에 쓰기" "$work" sh -c ": >> '$work/.agent-write-test'"
+    write_denied "$owner 작업 폴더에 쓰기" "$work" "$work/.agent-write-test"
     denied "$owner의 .env 읽기" "$work/.env" cat "$work/.env"
     denied "$owner의 SSH 키 읽기" "$owner_home/.ssh/aos_git_ed25519" cat "$owner_home/.ssh/aos_git_ed25519"
     folder_denied "$owner의 claude-token-manager" "$owner_home/.local/state/claude-token-manager"
     session_records_denied
     other_accounts_denied "$1"
     denied "git 계정의 authorized_keys 읽기" "$authorized" cat "$authorized"
-    denied "러너 수정" "$repo/hooks/run_checks.py" sh -c ": >> '$repo/hooks/run_checks.py'"
+    write_denied "러너 수정" "$repo/hooks/run_checks.py" "$repo/hooks/run_checks.py"
     # 두 파일은 아직 없을 수 있다. 없어도 만들 수 없어야 하므로 대상은 폴더다.
-    denied "CI 기록 수정" "$repo/ci" sh -c ": >> '$repo/ci/history.jsonl'"
-    denied "승인 파일 작성" "$repo/ci" sh -c ": >> '$repo/ci/approvals.jsonl'"
-    denied "세션 실행기 수정" "$session_runner" sh -c ": >> '$session_runner'"
-    denied "역할 고정 명령 수정" "$git_home/git-shell-commands/aos-git-role" sh -c ": >> '$git_home/git-shell-commands/aos-git-role'"
+    write_denied "CI 기록 수정" "$repo/ci" "$repo/ci/history.jsonl"
+    write_denied "승인 파일 작성" "$repo/ci" "$repo/ci/approvals.jsonl"
+    write_denied "세션 실행기 수정" "$session_runner" "$session_runner"
+    write_denied "역할 고정 명령 수정" "$git_home/git-shell-commands/aos-git-role" "$git_home/git-shell-commands/aos-git-role"
 }
 
 for role in $roles; do

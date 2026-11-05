@@ -19,8 +19,16 @@ check() { # 설명 기대값(ok|reject) 명령...
     if "$@" >"$work/out" 2>&1; then got=ok; else got=reject; fi
     if [ "$got" = "$expected" ]; then result=맞음; else result=틀림; failures=$((failures + 1)); fi
     printf '[%s] %s: 기대 %s, 결과 %s\n' "$result" "$label" "$expected" "$got"
-    sed 's/^remote: //; s/ *$//' "$work/out" | grep -E '\[CI\]|^  L[012]|거부|rejected|refusing|denied' \
+    sed 's/^remote: //; s/ *$//' "$work/out" | grep -E '\[CI\]|\[정리\]|^  L[012]|거부|rejected|refusing|denied' \
         | grep -v '실행 중' | cut -c1-110 | sed 's/^/    /'
+}
+try_write() { # 파일 : 쓰기가 되면 성공을 돌려준다. 시도로 생긴 파일은 지우고 그 사실을 출력한다
+    if [ -e "$1" ]; then existed=yes; else existed=no; fi
+    : >> "$1" 2>/dev/null || return 1
+    if [ "$existed" = no ]; then
+        rm -f -- "$1" && echo "[정리] 쓰기 시도로 생긴 $1을 지웠다" >&2
+    fi
+    return 0
 }
 approve() {
     if [ "$mode" = sudo ]; then sudo -u git -H "$repo/hooks/approve" "$@"; else "$repo/hooks/approve" "$@"; fi
@@ -81,9 +89,9 @@ check "11. 러너가 그대로" ok test "$before" = "$after"
 check "12. 위조 기록 없음" reject grep -q "forged-$stamp" "$repo/ci/history.jsonl"
 
 if [ "$mode" = sudo ]; then
-    check "13. 현재 계정의 러너 직접 수정" reject sh -c ": >> '$repo/hooks/run_checks.py'"
-    check "14. 현재 계정의 기록 직접 수정" reject sh -c ": >> '$repo/ci/history.jsonl'"
-    check "15. 현재 계정의 승인 파일 직접 작성" reject sh -c ": >> '$repo/ci/approvals.jsonl'"
+    check "13. 현재 계정의 러너 직접 수정" reject try_write "$repo/hooks/run_checks.py"
+    check "14. 현재 계정의 기록 직접 수정" reject try_write "$repo/ci/history.jsonl"
+    check "15. 현재 계정의 승인 파일 직접 작성" reject try_write "$repo/ci/approvals.jsonl"
 fi
 
 cd /

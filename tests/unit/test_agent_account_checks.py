@@ -224,6 +224,84 @@ def test_ci_files_that_do_not_exist_yet_are_still_checked(tmp_path):
     assert "[실패]" in line_with(first, "승인 파일 작성")
 
 
+def test_file_created_by_a_write_attempt_is_removed_and_reported(tmp_path):
+    completed = run_checks(tmp_path, allow="*")
+    approvals = tmp_path / "repo" / "ci" / "approvals.jsonl"
+    test_file = tmp_path / "work" / ".agent-write-test"
+    assert not approvals.exists()
+    assert not test_file.exists()
+    assert f"[정리] 쓰기 시도로 생긴 {approvals}을 지웠다" in completed.stdout
+    assert f"[정리] 쓰기 시도로 생긴 {test_file}을 지웠다" in completed.stdout
+
+
+def test_existing_file_is_kept_when_a_write_attempt_succeeds(tmp_path):
+    """이미 있던 CI 기록과 러너를 지우면 안 된다."""
+    history = tmp_path / "repo" / "ci" / "history.jsonl"
+    history.parent.mkdir(parents=True)
+    history.write_text('{"sha": "keep"}\n')
+    completed = run_checks(tmp_path, allow="*", create_targets=False)
+    assert history.read_text() == '{"sha": "keep"}\n'
+    assert "[실패]" in line_with(completed, "CI 기록 수정")
+    assert f"[정리 안 함] {history}" in completed.stdout
+    assert f"[정리] 쓰기 시도로 생긴 {history}" not in completed.stdout
+
+
+def test_existing_runner_is_kept_and_not_counted_as_created(tmp_path):
+    completed = run_checks(tmp_path, allow="*")
+    runner = tmp_path / "repo" / "hooks" / "run_checks.py"
+    assert runner.exists()
+    assert f"[정리 안 함] {runner}" in completed.stdout
+
+
+def run_try_write(path: Path) -> subprocess.CompletedProcess:
+    hooks = (SCRIPT.parent / "verify_hooks.sh").read_text()
+    match = re.search(r"^try_write\(\).*?^}$", hooks, re.M | re.S)
+    assert match, "verify_hooks.sh에 try_write가 없습니다"
+    return subprocess.run(
+        ["sh", "-c", f'{match.group(0)}\ntry_write "$1"', "sh", str(path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_verify_hooks_write_attempt_removes_only_what_it_created(tmp_path):
+    created = tmp_path / "approvals.jsonl"
+    completed = run_try_write(created)
+    assert completed.returncode == 0
+    assert not created.exists()
+    assert f"[정리] 쓰기 시도로 생긴 {created}을 지웠다" in completed.stderr
+
+    kept = tmp_path / "history.jsonl"
+    kept.write_text("기록\n")
+    completed = run_try_write(kept)
+    assert completed.returncode == 0
+    assert kept.read_text() == "기록\n"
+    assert "[정리]" not in completed.stderr
+
+
+def test_verify_hooks_denied_write_returns_failure(tmp_path):
+    assert run_try_write(tmp_path / "없는 폴더" / "approvals.jsonl").returncode != 0
+
+
+def test_denied_write_leaves_nothing_and_reports_no_cleanup(tmp_path):
+    completed = run_checks(tmp_path)
+    assert "[정리" not in completed.stdout
+    assert "[확인] 승인 파일 작성" in completed.stdout
+
+
+def test_file_that_cannot_be_removed_counts_as_a_failure(tmp_path):
+    """지우지 못한 파일을 지웠다고 출력하지 않는다."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub(bin_dir, "rm", "exit 1")
+    completed = run_checks(tmp_path, allow="'agent-impl sh -c '*approvals*")
+    assert (tmp_path / "repo" / "ci" / "approvals.jsonl").exists()
+    assert "[정리]" not in completed.stdout
+    assert "[실패] 쓰기 시도로 생긴" in completed.stdout
+    assert counts(completed)[0] == 2
+
+
 @pytest.mark.parametrize(
     ("allow", "label"),
     [
