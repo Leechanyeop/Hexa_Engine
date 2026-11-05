@@ -856,3 +856,30 @@ def test_sandbox_session_refuses_a_worktree(tmp_path):
     )
     assert completed.returncode != 0
     assert "독립 clone" in completed.stderr
+
+
+def test_sandbox_session_refuses_a_role_of_another_account(tmp_path):
+    """역할마다 계정이 다르므로 이 계정에 없는 역할로는 명령을 실행하지 않는다."""
+    root = Path(__file__).resolve().parents[2]
+    write(tmp_path, ".ssh/aos/impl_ed25519", "")
+    (tmp_path / "clone" / ".git").mkdir(parents=True)
+    marker = tmp_path / "ran"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(root / "scripts/ci/sandbox_session.py"),
+            "--role",
+            "review",
+            "--clone",
+            str(tmp_path / "clone"),
+            "--",
+            "touch",
+            str(marker),
+        ],
+        env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 2
+    assert "review 역할의 키가 없습니다" in completed.stderr
+    assert not marker.exists()

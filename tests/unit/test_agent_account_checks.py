@@ -27,31 +27,33 @@ def stub(folder: Path, name: str, body: str) -> None:
 def run_checks(
     tmp_path: Path,
     *,
-    groups: str = "agent",
+    roles: str = "impl",
+    extra_groups: str = "",
     known_groups: tuple[str, ...] = ("lxd", "docker", "sudo", "adm"),
     socket_stat: str = "root docker 660",
     socket_mode_text: str = "srw-rw----",
     socket_exists: bool = True,
     agent_runs: bool = True,
-    agent_commands_succeed: bool = False,
+    allow: str = "",
     create_targets: bool = True,
 ) -> subprocess.CompletedProcess:
+    """allow는 '계정 명령...'에 맞출 셸 패턴이다. 맞으면 명령을 실제로 실행하고 아니면 거부한다."""
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+    bin_dir.mkdir(exist_ok=True)
     known = " ".join(known_groups)
     stub(
         bin_dir,
         "id",
         f"""case "$1" in
-    -nG) echo "{groups}" ;;
-    *) echo "uid=1001(agent) gid=1001(agent) groups={groups}" ;;
+    -nG) echo "$2 {extra_groups}" | sed 's/ *$//' ;;
+    *) echo "uid=1001($1) gid=1001($1) groups=$1" ;;
 esac""",
     )
     stub(bin_dir, "getent", f'case " {known} " in *" $2 "*) exit 0 ;; *) exit 2 ;; esac')
     stub(bin_dir, "stat", f'echo "{socket_stat}"')
     stub(bin_dir, "ls", f'echo "{socket_mode_text} 1 root docker 0 Oct  6 01:25 $2"')
     stub(bin_dir, "sudo", 'echo "User agent is not allowed to run sudo"')
-    stub(bin_dir, "passwd", 'echo "agent L 2026-11-05"')
+    stub(bin_dir, "passwd", 'echo "$2 L 2026-11-05"')
     stub(bin_dir, "ss", "exit 0")
 
     home, work, repo, git_home = (tmp_path / n for n in ("home", "work", "repo", "git"))
@@ -75,9 +77,8 @@ esac""",
 
     # as_agent만 바꾼다. 실행되는 판정 코드는 스크립트의 구간 그대로다.
     run_true = "return 0" if agent_runs else "return 1"
-    run_other = "return 0" if agent_commands_succeed else "return 1"
     script = f"""set -eu
-agent=agent
+roles='{roles}'
 owner=blackhood
 owner_home='{home}'
 work='{work}'
@@ -86,7 +87,13 @@ git_home='{git_home}'
 authorized='{authorized}'
 docker_socket='{socket}'
 session_runner='{runner}'
-as_agent() {{ if [ "$1" = true ]; then {run_true}; else {run_other}; fi; }}
+as_agent() {{
+    [ "$1" != true ] || {run_true}
+    case "$agent $*" in
+        {allow or "__nothing__"}) "$@" ;;
+        *) return 1 ;;
+    esac
+}}
 {checks_section()}
 echo "failures=$failures not_applicable=$not_applicable"
 """
@@ -115,26 +122,40 @@ def line_with(completed: subprocess.CompletedProcess, text: str) -> str:
 def test_clean_agent_passes_with_nothing_skipped(tmp_path):
     completed = run_checks(tmp_path)
     assert counts(completed) == (0, 0)
-    assert "uid=1001(agent)" in completed.stdout
+    assert "uid=1001(agent-impl)" in completed.stdout
+
+
+def test_every_role_account_is_checked(tmp_path):
+    completed = run_checks(tmp_path, roles="impl acceptance review")
+    assert counts(completed) == (0, 0)
+    for account in ("agent-impl", "agent-acceptance", "agent-review"):
+        assert f"[확인] {account}로 명령 실행 가능" in completed.stdout
+        assert f"uid=1001({account})" in completed.stdout
+
+
+def test_failure_in_a_later_account_is_counted(tmp_path):
+    completed = run_checks(tmp_path, roles="impl review", allow="'agent-review cat '*/.env")
+    assert "[실패] blackhood의 .env 읽기" in completed.stdout
+    assert counts(completed)[0] == 1
 
 
 @pytest.mark.parametrize("group", ["lxd", "docker", "sudo", "adm"])
 def test_membership_in_a_privileged_group_fails(tmp_path, group):
-    completed = run_checks(tmp_path, groups=f"agent {group}")
-    assert f"[실패] agent가 {group} 그룹에 있음" in completed.stdout
+    completed = run_checks(tmp_path, extra_groups=group)
+    assert f"[실패] agent-impl가 {group} 그룹에 있음" in completed.stdout
     assert counts(completed)[0] >= 1
 
 
 def test_group_name_is_matched_whole(tmp_path):
     """다른 그룹 이름의 일부가 같다고 그 그룹의 구성원으로 판정하지 않는다."""
-    completed = run_checks(tmp_path, groups="agent docker-users")
-    assert "[확인] agent가 docker 그룹에 없음" in completed.stdout
+    completed = run_checks(tmp_path, extra_groups="docker-users")
+    assert "[확인] agent-impl가 docker 그룹에 없음" in completed.stdout
 
 
 def test_group_missing_from_the_system_is_not_confirmed(tmp_path):
     completed = run_checks(tmp_path, known_groups=("docker", "sudo", "adm"))
-    assert "[해당 없음] agent가 lxd 그룹에 없음" in completed.stdout
-    assert "[확인] agent가 lxd" not in completed.stdout
+    assert "[해당 없음] agent-impl가 lxd 그룹에 없음" in completed.stdout
+    assert "[확인] agent-impl가 lxd" not in completed.stdout
     assert counts(completed) == (0, 1)
 
 
@@ -145,23 +166,23 @@ def test_missing_socket_is_not_confirmed(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("groups", "socket_stat", "closed"),
+    ("extra_groups", "socket_stat", "closed"),
     [
-        ("agent", "root docker 660", True),
-        ("agent", "root root 600", True),
-        ("agent", "root docker 1660", True),
-        ("agent", "root docker 661", True),
-        ("agent docker", "root docker 660", False),
-        ("agent docker", "root docker 640", False),
-        ("agent docker", "root docker 600", True),
-        ("agent", "root docker 666", False),
-        ("agent", "root docker 664", False),
-        ("agent", "agent docker 600", False),
-        ("agent", "agent docker 060", True),
+        ("", "root docker 660", True),
+        ("", "root root 600", True),
+        ("", "root docker 1660", True),
+        ("", "root docker 661", True),
+        ("docker", "root docker 660", False),
+        ("docker", "root docker 640", False),
+        ("docker", "root docker 600", True),
+        ("", "root docker 666", False),
+        ("", "root docker 664", False),
+        ("", "agent-impl docker 600", False),
+        ("", "agent-impl docker 060", True),
     ],
 )
-def test_socket_verdict_follows_owner_group_and_mode(tmp_path, groups, socket_stat, closed):
-    completed = run_checks(tmp_path, groups=groups, socket_stat=socket_stat)
+def test_socket_verdict_follows_owner_group_and_mode(tmp_path, extra_groups, socket_stat, closed):
+    completed = run_checks(tmp_path, extra_groups=extra_groups, socket_stat=socket_stat)
     line = line_with(completed, "docker.sock")
     assert ("[확인]" if closed else "[실패]") in line
     assert socket_stat.split()[2] in line
@@ -181,21 +202,20 @@ def test_missing_targets_are_not_confirmed(tmp_path):
 
 
 def test_targets_that_exist_fail_when_agent_can_reach_them(tmp_path):
-    completed = run_checks(tmp_path, agent_commands_succeed=True)
+    completed = run_checks(tmp_path, allow="*")
     for label in ("blackhood의 .env 읽기", "러너 수정", "승인 파일 작성", "sudo -n true"):
         assert "[실패]" in line_with(completed, label)
 
 
 def test_ci_files_that_do_not_exist_yet_are_still_checked(tmp_path):
     """history.jsonl이나 approvals.jsonl이 아직 없어도 agent가 만들 수 있으면 실패다."""
-    first = run_checks(tmp_path, agent_commands_succeed=True)
+    first = run_checks(tmp_path, allow="*")
     assert "[실패]" in line_with(first, "승인 파일 작성")
-    assert not (tmp_path / "repo" / "ci" / "approvals.jsonl").exists()
 
 
 def test_agent_that_cannot_run_anything_fails_the_premise(tmp_path):
     completed = run_checks(tmp_path, agent_runs=False)
-    assert "[실패] agent로 명령 실행 가능" in completed.stdout
+    assert "[실패] agent-impl로 명령 실행 가능" in completed.stdout
     assert counts(completed)[0] == 1
 
 
@@ -203,7 +223,7 @@ def test_unknown_agent_stops_instead_of_judging_empty_groups(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     stub(bin_dir, "id", "exit 1")
-    script = f"set -eu\nagent=agent\nowner=o\n{checks_section()}\necho 끝까지 실행됨\n"
+    script = f"set -eu\nroles=impl\nowner=o\n{checks_section()}\necho 끝까지 실행됨\n"
     completed = subprocess.run(
         ["sh", "-c", script],
         env={"PATH": f"{bin_dir}:/usr/bin:/bin", "LC_ALL": "C.UTF-8"},

@@ -1,7 +1,7 @@
-"""agent 계정의 세션을 역할에 맞는 Landlock 안에서 시작한다.
+"""역할별 agent 계정의 세션을 Landlock 안에서 시작한다.
 
-쓰기는 독립 clone과 세션 임시 폴더, Claude Code와 uv의 캐시 폴더로 제한한다. SSH 키는 그 역할의
-것만 읽을 수 있고 git이 그 키를 쓴다. 사용 예:
+쓰기는 독립 clone과 세션 임시 폴더, Claude Code와 uv의 캐시 폴더로 제한한다. 다른 역할의 키는 파일
+권한으로도 읽을 수 없고, git은 이 계정의 역할 키를 쓴다. 사용 예 (agent-review 계정에서):
     aos-session --role review --clone ~/aos-review -- claude
 """
 
@@ -35,7 +35,7 @@ def sandbox_paths(
         str(home / ".local" / "bin"),
         str(home / ".local" / "share" / "uv"),
         str(home / ".local" / "share" / "claude"),
-        # 이 역할의 키만 읽는다. 다른 역할의 키와 홈의 나머지는 읽지 못한다.
+        # 이 역할의 키만 읽는다. 홈의 나머지는 읽지 못한다.
         str(key),
         f"{key}.pub",
         str(home / ".ssh" / "known_hosts"),
@@ -69,6 +69,8 @@ def main() -> int:
         parser.error("실행할 명령이 없습니다")
     if not (clone / ".git").is_dir():
         parser.error(f"{clone}은 독립 clone이 아닙니다 (worktree는 원본 .git에 쓰게 됩니다)")
+    if not role_key(args.role).exists():
+        parser.error(f"이 계정에는 {args.role} 역할의 키가 없습니다 (역할마다 계정이 다릅니다)")
     abi = ci._landlock_abi()
     if abi < 1:
         print("Landlock을 쓸 수 없어 세션을 시작하지 않았습니다", file=sys.stderr)
