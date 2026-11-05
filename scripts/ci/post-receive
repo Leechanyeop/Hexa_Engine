@@ -1,0 +1,5 @@
+#!/bin/sh
+# 서버 bare 저장소의 hooks/에 설치해 쓴다. 결과는 push를 막지 않고 <저장소>/ci/에 기록된다.
+PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+export PATH
+exec uv run --no-project --python 3.12 python "$(dirname "$0")/run_checks.py" "$PWD"
