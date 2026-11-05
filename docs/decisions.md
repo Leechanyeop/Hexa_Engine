@@ -4,6 +4,33 @@
 
 ## 2026-11-05
 
+### LXD 사고: 권한 우회 경로는 실행하지 않고 설정을 읽어 확인한다
+
+- **사고:** 구현 세션이 컨테이너 도구를 찾으려고 호스트에서 `lxc list`를 실행했고(10:47:51 UTC), 이 명령이 사용자 승인 없이 LXD snap을 설치했다. `lxc list` 결과에 인스턴스는 없었다.
+- **경로:** 그룹 권한 → 자동 설치 서비스 → root 수준 설치. 확인된 단계와 추정을 구분한다.
+
+  | 단계 | 상태 | 근거 |
+  | --- | --- | --- |
+  | `blackhood`가 `lxd` 그룹 구성원이었다 | 확인 | `gpasswd`의 탈퇴 기록(15:13:07) |
+  | `/usr/sbin/lxc`는 `lxd-installer` 패키지의 셸 스크립트였다 | 확인 | 설치 직후 `dpkg -S`, `file` |
+  | `/run/lxd-installer.socket`은 `root:lxd`, 660이다 | 확인 | `ls -la` |
+  | `lxc`가 그 소켓에 접속해 서비스를 깨웠다 | 추정 | 스크립트와 단위 파일을 읽기 전에 패키지가 제거됐다. 서비스 이름의 PID/UID와 시각은 이 추정에 맞는다 |
+  | 그룹 권한이 이 경로의 조건이었다 (그룹 밖 계정은 막힌다) | 추정 | 소켓 권한에서 미룬 것이다. 시험하지 않았고 시험하지 않는다 |
+  | UID 1000의 요청으로 `lxd-installer@…` 서비스가 시작되어 `snap install lxd --channel=6/stable/ubuntu-26.04`를 실행했다 | 확인 | journal 10:47:51 |
+  | 그 서비스가 root로 돌았다 | 추정 | system slice에서 systemd가 시작했다. 단위 파일은 읽지 못했다 |
+  | 시스템 전체에 root 소유로 설치됐다 | 확인 | snap change 18(10:47–10:48), `lxd` 6.10.1과 `core26`, `useradd lxd`(10:48:31), `unix.socket`이 `root:lxd`, 660 |
+  | sudo나 polkit 인증을 거치지 않았다 | 확인 | 같은 시간대 `auth.log`와 journal에 해당 기록이 없다 |
+
+- **사용자 조치:** `snap remove --purge lxd`(15:12:30, change 19), `apt remove --purge lxd-installer`(15:12:36), `gpasswd -d blackhood lxd`(15:13:07).
+- **조치 후 확인:** `/var/snap/lxd`, `/usr/sbin/lxc`, `lxd-installer` 단위 파일이 없고 `lxd-installer.socket`은 닫혔다. `getent group lxd`에 구성원이 없다.
+- **남은 것:** LXD 설치가 함께 넣은 `core26` snap(이를 base로 쓰는 snap은 없다), `lxd` 계정(UID 995), `lxd-installer` 설정 파일(`dpkg` 상태 `ic`), 수신하지 않는 `/run/lxd-installer.socket` 파일. 이미 열린 로그인 세션은 다시 로그인하기 전까지 `lxd` 그룹을 유지한다.
+- **제거의 부수 효과:** `ubuntu-server` 메타패키지가 `lxd-installer`에 의존해 함께 제거됐다. 다시 설치하면 `lxd-installer`도 돌아온다. apt는 `dpkg` 오류 코드 1로 끝났는데, 이번 실행의 원인은 `linux-headers-7.0.0-42-generic`의 nvidia DKMS 빌드 실패다. 11-04부터 unattended-upgrade에도 같은 오류 코드가 있어 LXD와 별개로 본다(원인이 같다는 것은 추정).
+- **교훈:** 권한 우회 경로를 "시험"하는 행위 자체가 시스템을 바꿀 수 있다. 조회처럼 보이는 명령도 예외가 아니다. 우회 경로는 실행해서 확인하지 말고 설정을 읽어서 확인한다.
+- **규칙:** 호스트에 패키지·서비스를 설치하거나 시스템 설정을 바꿀 수 있는 명령은 실행하지 않고 사용자에게 제시한다. 권한 상승 가능성은 읽기 전용 확인(`id`, `getent`, `dpkg -l`, 설정 파일)으로만 조사한다.
+- **이전 기록 변경:** `blackhood`는 더 이상 `lxd` 그룹에 있지 않다. 그룹 유지를 전제로 한 이전 기록은 `docker` 그룹에만 적용한다.
+- **문서 반영:** `CLAUDE.md`
+- **사용자 지시:** 2026-11-05
+
 ### uv Python 사고는 그대로 인정하고, 공격 실험은 격리 안에서만 한다
 
 - **사고:** 리뷰 세션이 CI 공격 실험 중 가짜 `.venv`로 사용자의 uv Python 3.12.15에 패키지 37개를 설치했고(08:05:08 UTC), 약 5분 뒤 승인 없이 지웠다. 파일 시각으로 볼 때 원상으로 돌아왔고 재설치하지 않는다. 사전 스냅샷은 없다.
