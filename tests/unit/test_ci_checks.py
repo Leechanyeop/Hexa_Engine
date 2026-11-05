@@ -844,6 +844,8 @@ def test_sandbox_session_refuses_a_worktree(tmp_path):
         [
             sys.executable,
             str(root / "scripts/ci/sandbox_session.py"),
+            "--role",
+            "review",
             "--clone",
             str(worktree),
             "--",

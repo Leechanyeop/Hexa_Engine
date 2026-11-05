@@ -1,7 +1,8 @@
-"""리뷰·공격 실험 세션을 Landlock 안에서 시작한다.
+"""agent 계정의 세션을 역할에 맞는 Landlock 안에서 시작한다.
 
-쓰기는 독립 clone과 세션 임시 폴더, Claude Code와 uv의 캐시 폴더로 제한한다. 사용 예:
-    python3 scripts/ci/sandbox_session.py --clone ~/aos-review -- claude
+쓰기는 독립 clone과 세션 임시 폴더, Claude Code와 uv의 캐시 폴더로 제한한다. SSH 키는 그 역할의
+것만 읽을 수 있고 git이 그 키를 쓴다. 사용 예:
+    aos-session --role review --clone ~/aos-review -- claude
 """
 
 import argparse
@@ -15,9 +16,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import run_checks as ci  # noqa: E402
 
+ROLES = ("impl", "acceptance", "review")
 
-def sandbox_paths(clone: Path, scratch: Path, command: str) -> tuple[list[str], list[str]]:
+
+def role_key(role: str) -> Path:
+    return Path.home() / ".ssh" / "aos" / f"{role}_ed25519"
+
+
+def sandbox_paths(
+    clone: Path, scratch: Path, command: str, role: str
+) -> tuple[list[str], list[str]]:
     home = Path.home()
+    key = role_key(role)
     binary = shutil.which(command)
     read = [
         *ci.SANDBOX_READ_ROOTS,
@@ -25,11 +35,10 @@ def sandbox_paths(clone: Path, scratch: Path, command: str) -> tuple[list[str], 
         str(home / ".local" / "bin"),
         str(home / ".local" / "share" / "uv"),
         str(home / ".local" / "share" / "claude"),
-        # push에 쓰는 전용 키만 읽는다. 다른 키와 홈의 나머지는 읽지 못한다.
-        str(home / ".ssh" / "aos_git_ed25519"),
-        str(home / ".ssh" / "aos_git_ed25519.pub"),
+        # 이 역할의 키만 읽는다. 다른 역할의 키와 홈의 나머지는 읽지 못한다.
+        str(key),
+        f"{key}.pub",
         str(home / ".ssh" / "known_hosts"),
-        str(home / ".ssh" / "config"),
         "/usr/local",
     ]
     if binary:
@@ -50,6 +59,7 @@ def sandbox_paths(clone: Path, scratch: Path, command: str) -> tuple[list[str], 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--role", choices=ROLES, required=True, help="세션 역할")
     parser.add_argument("--clone", type=Path, required=True, help="세션이 쓸 독립 clone")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="-- 뒤에 실행할 명령")
     args = parser.parse_args()
@@ -65,8 +75,11 @@ def main() -> int:
         return 1
 
     scratch = Path(tempfile.mkdtemp(prefix="aos-session-"))
-    read, write = sandbox_paths(clone, scratch, command[0])
+    read, write = sandbox_paths(clone, scratch, command[0], args.role)
     os.environ["TMPDIR"] = str(scratch)
+    os.environ["GIT_SSH_COMMAND"] = (
+        f"ssh -i {role_key(args.role)} -o IdentitiesOnly=yes -o BatchMode=yes"
+    )
     os.chdir(clone)
     ci._enter_sandbox(abi, read, write)
     os.execvp(command[0], command)
