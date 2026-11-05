@@ -170,9 +170,12 @@ Task에는 사람이 읽는 표시용 코드 `code`(예: `T-0012`, 프로젝트 
 | rounds, budget\_tokens, used\_tokens | PipelineRun | 검토 횟수와 예산 |
 | run\_id, step | AICallLog | draft · review · revise |
 | agent\_run\_id | AICallLog | FK → AgentRun, nullable. AgentRun 단위가 아닌 호출이면 null |
-| provider, model | AICallLog | anthropic / openai, 모델명 |
+| attempt | AICallLog | 시도 번호. 같은 호출 안에서 1부터 시작한다 |
+| provider, model | AICallLog | anthropic / openai, 실제로 응답한 모델 (응답이 없으면 요청한 모델) |
 | prompt\_hash, input\_tokens, output\_tokens | AICallLog | 프롬프트 원문은 파일로, 해시만 DB에 |
 | cost\_usd, latency\_ms, error | AICallLog | 비용, 지연, 오류 |
+
+AICallLog는 호출이 아니라 시도마다 한 행이다. 재시도, 스키마 재요청, 서버 측 fallback의 시도도 각각 한 행이며, 토큰과 비용은 그 시도의 값이다.
 
 ### TaskLog
 
@@ -288,10 +291,12 @@ REST API는 `/api/v1` 아래에 둔다. Telegram 봇과 이후 웹 대시보드�
 | --- | --- |
 | 앱 | `app.main:app` (ASGI). `uvicorn app.main:app --port <포트>`로 실행한다 |
 | 작업 디렉터리 | 저장소 루트 |
-| DB | 환경 변수 `DATABASE_URL`(예: `sqlite:////tmp/x/aos.db`). 프로세스 시작 시 한 번 읽는다 |
+| DB | 환경 변수 `DATABASE_URL`(예: `sqlite:///<tmp_path>/aos.db`). 프로세스 시작 시 한 번 읽는다 |
 | 스키마 생성 | 같은 환경 변수로 `alembic upgrade head` |
 | 인증 키 | 환경 변수 `API_KEY`. 비어 있거나 없으면 인증이 필요한 요청을 모두 거부한다 |
 | 테스트 데이터 | 작업을 만드는 API는 MVP 1-1에 없다. `app.models`의 `Project`, `Phase`, `Task`, `TaskDependency`와 2장의 컬럼으로 DB에 직접 넣는다. `id`, `created_at`, `updated_at`은 생략할 수 있다. `Task`의 필수 값은 `project_id`, `phase_id`, `code`, `title`, `type`, `status`다 |
+| 직접 삽입의 범위 | **`app.models` 직접 삽입은 픽스처 준비용으로만 허용한다.** 검증 대상 동작(상태 전이, 의존성 추가, 건너뛰기)을 직접 삽입으로 대신하지 않는다. 결과는 API 응답으로 확인하고, 응답에 없는 `TaskLog`와 `AICallLog`, 거부된 요청이 남긴 DB 상태만 읽어서 확인한다 |
+| CI 실행 조건 | 임시 파일은 pytest의 `tmp_path`에만 쓴다. 그 밖의 경로는 격리로 막힌다. `conftest.py`는 `tests/acceptance/` 안의 것만 읽고, push된 pytest 설정(`addopts` 등)은 쓰지 않는다. 플러그인 자동 로드는 꺼져 있다 |
 
 **인증과 응답**
 
@@ -360,8 +365,8 @@ class LLMClient(Protocol):
 
 - 어댑터: `AnthropicClient`, `OpenAIClient`. 새 모델은 어댑터 하나만 추가한다.
 - 역할 매핑은 설정 파일에서 정한다: `designer: anthropic/<model>`, `reviewer: openai/<model>`. 모델명은 코드에 하드코딩하지 않는다.
-- 재시도: 네트워크·429·5xx 오류는 지수 백오프로 3회. 스키마 파싱 실패는 1회 재요청 후 실패 처리. 거절과 `max_tokens` 잘림은 재시도하지 않는다.
-- SDK 자체 재시도는 끄고, 재시도한 호출도 시도마다 `AICallLog`에 남긴다.
+- 재시도: 네트워크·429·5xx 오류는 지수 백오프로 최초 1회 + 재시도 최대 3회 = 최대 4회 호출한다. 스키마 파싱 실패는 최초 1회 + 재요청 1회 = 최대 2회 호출 후 실패 처리. 거절과 `max_tokens` 잘림은 재시도하지 않는다.
+- SDK 자체 재시도는 끄고, 시도마다 `AICallLog` 한 행을 남긴다(시도 번호, 실제 응답 모델, 오류, 토큰, 비용).
 
 ### 공개 계약: LLMClient (MVP 1-2)
 
@@ -388,14 +393,27 @@ class LLMClient(Protocol):
 | `app.ai.fake.FakeLLMClient` | `FakeLLMClient(responses=[…], input_tokens=, output_tokens=, cost_usd=, model=)` (`responses` 외 선택) | 항목을 순서대로 돌려준다. 문자열이나 `BaseModel`은 응답 텍스트, 예외는 그대로 던진다. 받은 호출은 `.calls`에 쌓인다 |
 | `app.ai.anthropic_client.AnthropicClient` | 키워드 전용 `api_key`, `model`, `prices`(모델명 → `ModelPrice`), `timeout_sec`, `http_client` | `provider = "anthropic"`. 거절·잘림·스키마 실패를 위 오류로 바꾼다 |
 | `app.ai.openai_client.OpenAIClient` | 키워드 전용 `api_key`, `model`, `price`, `timeout_sec`, `http_client` | `provider = "openai"`. 같은 `LLMResult`와 오류를 쓴다 |
-| `app.ai.retry.RetryingLLMClient` | `RetryingLLMClient(inner, sleep=비동기 함수)` | 일시적 오류는 처음 호출 뒤 3회까지 다시 보낸다(최대 4회 호출). 대기는 지수 백오프로 커진다. 스키마 실패는 1회 다시 보낸다(최대 2회 호출). 거절과 잘림은 다시 보내지 않는다 |
-| `app.ai.logged.LoggedLLMClient` | `LoggedLLMClient(inner, write_session_factory, prompt_log_dir, *, run_id, step, agent_run_id=None)` | 호출 한 번마다 `AICallLog` 한 건을 남긴다. `LLMError`로 실패한 호출도 `error`와 사용량을 남긴다. 프롬프트 원문은 `<prompt_log_dir>/<prompt_hash>.json`에 저장한다 |
+| `app.ai.retry.RetryingLLMClient` | `RetryingLLMClient(inner, sleep=비동기 함수)` | 일시적 오류는 최초 1회 + 재시도 최대 3회 = 최대 4회 호출한다. 대기는 지수 백오프로 커진다. 스키마 실패는 최초 1회 + 재요청 1회 = 최대 2회 호출한다. 거절과 잘림은 다시 보내지 않는다 |
+| `app.ai.logged.LoggedLLMClient` | `LoggedLLMClient(inner, write_session_factory, prompt_log_dir, *, run_id, step, agent_run_id=None)` | 시도 한 번마다 `AICallLog` 한 행을 남긴다. `LLMError`로 실패한 시도도 `error`와 사용량을 남긴다. 프롬프트 원문은 `<prompt_log_dir>/<prompt_hash>.json`에 저장한다 |
 
 `http_client`는 `httpx2.AsyncClient`다. `write_session_factory`는 `app.db.make_session_factory(app.db.make_engine(url), write=True)`로 만든다. `run_id`는 2장의 `PipelineRun.id`이고 `step`은 `app.models.enums.PipelineStep`이다.
 
+**시도 기록** (`app.models.AICallLog`)
+
+재시도까지 기록하려면 `RetryingLLMClient(LoggedLLMClient(…))`로 감싼다. 바깥 `generate` 호출 한 번에 대해 다음과 같이 남는다.
+
+| 컬럼 | 계약 |
+| --- | --- |
+| `attempt` | 1부터 시작해 시도마다 1씩 늘어난다. 일시적 오류 재시도와 스키마 재요청이 같은 번호 체계를 쓴다. 다음 `generate` 호출은 다시 1부터 시작한다 |
+| `model` | 그 시도에서 실제로 응답한 모델. 응답이 없는 시도는 요청한 모델 |
+| `error` | 성공한 시도는 null, 실패한 시도는 오류 내용 |
+| `input_tokens`, `output_tokens`, `cost_usd` | 합계가 아니라 그 시도의 값. 응답이 없는 시도는 0 |
+
+예: 일시적 오류 4번이면 `attempt` 1~4의 네 행이 모두 `error`와 함께 남는다. 스키마 실패 뒤 성공이면 `attempt` 1은 `error`와 사용량, 2는 `error` 없이 사용량이 남는다.
+
 **모델 설정** (`app.ai.registry`)
 
-- `load_model_config(path)`는 `[roles]`의 `역할 = "제공사/모델"`과 `[prices."모델"]`의 `input`, `output`을 읽어 `.roles[역할]`의 `.provider`, `.model`과 `.prices[모델]`을 돌려준다.
+- `load_model_config(path)`는 `[roles]`의 `역할 = "제공사/모델"`과 `[prices."모델"]`의 `input`, `output`을 읽어 `.roles[역할]`의 `.provider`, `.model`과 `.prices[모델]`을 돌려준다. 가격 항목의 출처, 확인 날짜, 캐시 가격은 기록용이며 비용 계산에 쓰지 않는다.
 - 형식이 틀린 역할, 가격이 없는 역할 모델, 없는 파일은 `LLMConfigError`다.
 
 **미정 (인수 테스트 대상이 아니다)**
@@ -404,7 +422,7 @@ class LLMClient(Protocol):
 - `retry-after` 값의 상한, 5xx의 `retry-after` 처리
 - `max_tokens`가 아닌 이유로 잘린 응답의 처리
 - 가격 값의 타입이 틀린 설정, 필드가 빠진 가격 항목
-- Anthropic 서버 측 fallback (`docs/decisions.md`의 승인 대기 항목)
+- Anthropic 서버 측 fallback의 유지 여부와, 유지할 때 서버 안의 앞선 시도에 남길 `error` 값 (`docs/decisions.md`의 승인 대기 항목)
 
 ### 실행 단계
 
