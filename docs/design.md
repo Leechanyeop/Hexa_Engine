@@ -294,7 +294,8 @@ class LLMClient(Protocol):
 
 - 어댑터: `AnthropicClient`, `OpenAIClient`. 새 모델은 어댑터 하나만 추가한다.
 - 역할 매핑은 설정 파일에서 정한다: `designer: anthropic/<model>`, `reviewer: openai/<model>`. 모델명은 코드에 하드코딩하지 않는다.
-- 재시도: 네트워크·429 오류는 지수 백오프로 3회. 스키마 파싱 실패는 1회 재요청 후 실패 처리.
+- 재시도: 네트워크·429·5xx 오류는 지수 백오프로 3회. 스키마 파싱 실패는 1회 재요청 후 실패 처리. 거절과 `max_tokens` 잘림은 재시도하지 않는다.
+- SDK 자체 재시도는 끄고, 재시도한 호출도 시도마다 `AICallLog`에 남긴다.
 
 ### 실행 단계
 
@@ -523,12 +524,17 @@ aos/
 │   │   ├── task_service.py     # 상태 전이, 의존성, 순환 검사
 │   │   ├── roadmap_engine.py   # 승인된 설계 → Phase·Task
 │   │   ├── context_manager.py  # Context Pack 조립·요약 갱신
+│   │   ├── ai_log_service.py   # AICallLog 기록
 │   │   └── today.py            # 오늘의 작업 선정
 │   ├── ai/
 │   │   ├── client.py           # LLMClient Protocol, LLMResult
 │   │   ├── anthropic_client.py
 │   │   ├── openai_client.py
 │   │   ├── registry.py         # 역할 → 모델 매핑
+│   │   ├── retry.py            # 재시도 (지수 백오프, 스키마 재요청)
+│   │   ├── logged.py           # 호출마다 AICallLog 기록
+│   │   ├── prompt_log.py       # 프롬프트 원문 파일 저장
+│   │   ├── fake.py             # 테스트용 FakeLLMClient
 │   │   ├── pipeline.py         # Draft → Review → Revise
 │   │   ├── budget.py
 │   │   └── prompts/            # 프롬프트 템플릿 (.md)
@@ -542,6 +548,8 @@ aos/
 │       ├── bot.py
 │       ├── handlers.py
 │       └── formatters.py
+├── config/
+│   └── models.toml             # 역할 → 모델 매핑과 가격
 ├── migrations/                 # Alembic
 ├── tests/
 │   ├── unit/                   # 상태 전이, 의존성, 선정 로직

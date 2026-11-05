@@ -19,6 +19,9 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///data/aos.db"
     sqlite_busy_timeout_ms: int = 5000
     vault_path: Path = Path("vault-test")
+    models_config_path: Path = Path("config/models.toml")
+    prompt_log_dir: Path = Path("data/prompts")
+    llm_timeout_sec: float = 120.0
 
 
 @lru_cache

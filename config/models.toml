@@ -1,0 +1,29 @@
+# 역할 → 모델 매핑과 가격. 모델명은 이 파일에만 둔다 (설계 문서 4장).
+# 형식: 역할 = "제공사/모델"
+
+[roles]
+designer = "anthropic/claude-opus-5-5"
+reviewer = "openai/gpt-6.1-sol"
+
+[anthropic]
+effort = "high"
+# 안전 분류기가 거절하면 서버가 다른 모델로 다시 실행한다. 끄려면 이 줄을 지운다.
+fallbacks = "default"
+
+# 100만 토큰당 USD. 가격이 없는 역할 모델은 시작 시 설정 오류로 처리한다.
+[prices."claude-opus-5-5"]
+input = 4.00
+output = 20.00
+
+# fallbacks = "default"가 실행할 수 있는 모델
+[prices."claude-opus-5"]
+input = 5.00
+output = 25.00
+
+[prices."claude-opus-4-8"]
+input = 5.00
+output = 25.00
+
+[prices."gpt-6.1-sol"]
+input = 2.00
+output = 10.00
