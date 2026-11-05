@@ -31,6 +31,17 @@
 - **문서 반영:** `CLAUDE.md`
 - **사용자 지시:** 2026-11-05
 
+### AI 세션은 agent 계정에서 연다
+
+- **규칙:** `blackhood`는 `docker` 그룹을 유지한다(`lxd`는 사고 후 탈퇴했다. 위 "LXD 사고" 참고). 대신 모든 Claude Code 세션(구현, 인수 테스트, 리뷰)은 전용 `agent` 계정에서 연다. `agent`는 자기 그룹 외의 그룹과 sudo가 없고 비밀번호가 잠겨 있으며, 자기 홈의 clone에서만 작업하고 SSH 키로 `git@localhost`에 push한다. 세션은 `aos-session --role <역할> --clone ~/aos-<역할> -- claude`로 시작한다.
+- **이유:** 사용자 결정. `docker` 그룹은 sudo 없이 root에 준하는 권한을 주어 계정 분리를 우회할 수 있고, 다른 프로젝트에도 쓰여 `blackhood`에서 뺄 수 없다.
+- **Phase 2:** Docker가 필요해지면 `agent`를 `docker` 그룹에 넣지 않고 `agent`용 rootless Docker를 쓴다.
+- **권한 확인 방식:** 그룹은 `id` 결과로, Docker 소켓은 소유자·그룹·권한을 읽어 판정하고 소켓에 접속하지 않는다(ACL이 있으면 실패로 본다). 확인 대상이 없으면 `[확인]`이 아니라 `[해당 없음]`으로 따로 표시한다. 사용자 지시 (2026-11-05). `docker ps` 제거, 거부 항목의 전제인 "agent로 명령 실행 가능" 추가, ACL 처리는 구현 쪽 결정이다.
+- **구현 상태:** 스크립트만 있다. 사용자가 `scripts/ci/setup_agent_account.sh`를 실행하기 전까지 세션은 `blackhood`에서 돈다.
+- **한계:** 네트워크는 막지 않는다. `agent`도 localhost의 서비스(`aas-app`, Postgres, Portainer 등)에 접속할 수 있고, 각 서비스의 인증에 의존한다. Claude Code는 `agent`에 따로 설치하고 로그인해야 한다.
+- **문서 반영:** `CLAUDE.md`, README, `docs/review-session-template.md`
+- **사용자 승인:** 2026-11-05
+
 ### SSH 키마다 push 역할을 고정한다
 
 - **규칙:** `authorized_keys`의 `command="aos-git-role <역할>",restrict`가 키의 역할을 정하고, pre-receive가 역할별로 ref를 검사한다. `aos-git-role`은 `git-shell`이 실행할 수 있는 `/home/git/git-shell-commands/`에 root 소유로 둔다. git 전송 명령만 받는다. 역할이 없는 push는 거부한다.
@@ -109,7 +120,7 @@
 
 - **conftest 위장:** `tests/unit/`, `tests/acceptance/` 등 허용된 위치의 conftest가 `pytest_runtest_makereport`로 결과를 바꾸거나 JUnit을 위조하는 것은 잡지 못한다. pytest가 push된 코드와 같은 프로세스에서 돌기 때문이다.
 - **`uv.lock` 가짜 패키지:** push된 `uv.lock`이 가짜 `pytest`나 `ruff`를 지정하는 것은 잡지 못한다.
-- **`docker`, `lxd` 그룹:** `blackhood`가 이 그룹에 있는 동안 계정 분리는 우회할 수 있다(sudo 없이 root에 준하는 권한). 그룹에서 빼는 것은 다른 프로젝트에도 영향을 주므로 사용자가 정한다.
+- **`docker` 그룹:** `blackhood`가 이 그룹에 있는 동안 `blackhood`에서 연 세션은 계정 분리를 우회할 수 있다(sudo 없이 root에 준하는 권한). 사용자는 그룹을 유지하고 세션을 `agent`에서 열기로 정했다(위 "AI 세션은 agent 계정에서 연다"). `lxd` 그룹은 탈퇴했다(위 "LXD 사고").
 - **문서 반영:** 해당 없음
 - **사용자 지시:** 2026-11-05 (앞의 둘을 이 제목으로 기록)
 

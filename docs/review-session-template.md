@@ -1,14 +1,16 @@
 # 리뷰·공격 실험 세션 양식
 
-리뷰 세션과 공격 실험은 `scripts/ci/sandbox_session.py`의 Landlock 격리 안에서, 독립 clone으로만 실행한다. subagent로 실행하지 않는다. 이유는 `docs/decisions.md`의 "uv Python 사고"에 있다.
+리뷰 세션과 공격 실험은 `agent` 계정에서 `aos-session`의 Landlock 격리 안에, 독립 clone으로만 실행한다. subagent로 실행하지 않는다. 이유는 `docs/decisions.md`의 "uv Python 사고"와 "AI 세션은 agent 계정에서 연다"에 있다.
 
 ## 시작
 
 ```bash
-git clone git@localhost:Haxa_Engine.git ~/aos-review
-cd ~/aos-review && git switch -c review/<주제> origin/<대상 브랜치>
-python3 scripts/ci/sandbox_session.py --clone ~/aos-review -- claude --setting-sources project,local
+sudo -iu agent
+cd ~/aos-review && aos-session --role review --clone ~/aos-review -- sh -c 'git fetch -q origin && git switch -c review/<주제> origin/<대상 브랜치>'
+aos-session --role review --clone ~/aos-review -- claude --setting-sources project,local
 ```
+
+`~/aos-review`는 `setup_agent_account.sh`가 만든다. `aos-session` 밖에서는 기본 키가 없어 fetch와 push가 되지 않는다.
 
 `--setting-sources project,local`은 사용자 설정의 훅을 끈다. worktree는 원본 `.git`에 쓰게 되므로 쓰지 않는다.
 
@@ -17,11 +19,11 @@ python3 scripts/ci/sandbox_session.py --clone ~/aos-review -- claude --setting-s
 | 구분 | 경로 |
 | --- | --- |
 | 쓰기 | clone, 세션 임시 폴더, `~/.claude`, `~/.claude.json`, `~/.cache/uv`, `~/.cache/claude`, `/tmp/claude-<uid>`, `/dev` |
-| 읽기 | 위 경로, 시스템 경로, `/usr/local`, `~/.local/bin`, `~/.local/share/uv`, `~/.local/share/claude`, 명령 설치 폴더, push 전용 키와 `~/.ssh`의 `config`, `known_hosts` |
+| 읽기 | 위 경로, 시스템 경로, `/usr/local`, `~/.local/bin`, `~/.local/share/uv`, `~/.local/share/claude`, 명령 설치 폴더, 그 역할의 SSH 키, `~/.ssh/known_hosts` |
 
 **격리로 막지 못하는 것**
 
-- **Docker:** Landlock은 소켓 연결을 막지 않는다. `blackhood`가 `docker` 그룹에 있으면 격리 안에서도 Docker로 격리를 벗어날 수 있다. 지시문으로 금지한다.
+- **Docker:** Landlock은 소켓 연결을 막지 않는다. 세션을 `blackhood`에서 열면 격리 안에서도 Docker로 격리를 벗어날 수 있다. `agent`에서 열면 그룹이 없어 Docker 소켓에 접속되지 않는다.
 - **Claude Code 설정:** `~/.claude`에 쓸 수 있으므로 설정과 다른 세션 기록을 바꿀 수 있다. 지시문으로 금지한다.
 - **네트워크:** 파일만 제한한다.
 

@@ -1,6 +1,7 @@
 #!/bin/sh
 # bare 저장소, hook, CI 기록을 git 계정으로 옮기고 push를 SSH로 바꾼다. 사용자가 직접 실행한다:
 #   sudo sh scripts/ci/setup_git_account.sh
+# 그다음 AI 세션 계정을 만든다: sudo sh scripts/ci/setup_agent_account.sh
 # 실행 전: 진행 중인 push가 없어야 한다. 원래 저장소는 지우지 않고 <이름>.migrated로 남긴다.
 # 되돌리기:
 #   chmod -R u+w ~/git/Haxa_Engine.git.migrated && mv ~/git/Haxa_Engine.git.migrated ~/git/Haxa_Engine.git
@@ -86,8 +87,9 @@ sshd -T 2>/dev/null | grep -iE '^(allowusers|allowgroups|denyusers) ' || true
 echo
 echo "== 남은 우회 경로 (이 스크립트가 바꾸지 않음)"
 id -nG "$owner" | tr ' ' '\n' | grep -E '^(docker|lxd)$' \
-    | sed "s/^/  $owner가 그룹에 있음: /; s/$/ (이 그룹은 sudo 없이 root에 준하는 권한을 줍니다)/" || true
+    | sed "s/^/  $owner가 그룹에 있음: /; s/$/ (AI 세션은 $owner에서 열지 않는다)/" || true
 sudo -l -U "$owner" | grep NOPASSWD | sed 's/^/  비밀번호 없는 sudo: /' || true
 echo
-echo "완료. 다음으로 시험:"
+echo "완료. 다음으로 hook 시험과 agent 계정 설정:"
 echo "  sh scripts/ci/verify_hooks.sh git@localhost:hook-test.git $test_repo sudo"
+echo "  sudo sh scripts/ci/setup_agent_account.sh"

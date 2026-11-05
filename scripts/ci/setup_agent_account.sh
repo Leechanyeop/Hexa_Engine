@@ -1,0 +1,196 @@
+#!/bin/sh
+# AI 세션 전용 agent 계정과 역할별 SSH 키를 만든다. setup_git_account.sh 다음에 사용자가 실행한다:
+#   sudo sh scripts/ci/setup_agent_account.sh
+# 다시 실행해도 된다. 있는 계정과 키는 유지하고 확인 단계를 다시 수행한다.
+# agent는 sudo, docker, lxd 그룹 없이 자기 홈의 clone에서만 작업하고 git@localhost로 push한다.
+# 되돌리기:
+#   sudo sed -i -E '/aos-git-role (impl|acceptance|review)"/d' /home/git/.ssh/authorized_keys
+#   sudo rm -r /usr/local/lib/aos /usr/local/bin/aos-session
+#   sudo userdel -r agent   (agent 홈의 clone과 키도 함께 지워진다)
+set -eu
+
+[ "$(id -u)" -eq 0 ] || { echo "sudo로 실행해야 합니다" >&2; exit 1; }
+owner=${SUDO_USER:?sudo로 실행해야 합니다}
+owner_home=$(getent passwd "$owner" | cut -d: -f6)
+script_dir=$(cd "$(dirname "$0")" && pwd)
+work=$(cd "$script_dir/../.." && pwd)
+agent=agent
+agent_home=/home/$agent
+git_home=/home/git
+repo=$git_home/Haxa_Engine.git
+authorized=$git_home/.ssh/authorized_keys
+remote=git@localhost:Haxa_Engine.git
+roles="impl acceptance review"
+docker_socket=/var/run/docker.sock
+session_runner=/usr/local/lib/aos/sandbox_session.py
+# agent가 읽을 수 없는 저장소 폴더에서 명령이 돌지 않게 한다.
+cd /
+
+[ -e "$repo/HEAD" ] && [ -e "$authorized" ] && [ -x /usr/local/bin/uv ] \
+    && [ -x "$git_home/git-shell-commands/aos-git-role" ] \
+    || { echo "먼저 setup_git_account.sh를 실행해야 합니다" >&2; exit 1; }
+
+as_agent() { sudo -u "$agent" -H env PATH=/usr/local/bin:/usr/bin:/bin LC_ALL=C.UTF-8 "$@"; }
+key_of() { echo "$agent_home/.ssh/aos/$1_ed25519"; }
+ssh_with() { echo "ssh -i $(key_of "$1") -o IdentitiesOnly=yes -o BatchMode=yes"; }
+
+echo "== 1. agent 계정 (보조 그룹 없음, 비밀번호 없음)"
+id "$agent" >/dev/null 2>&1 || useradd -m -U -d "$agent_home" -s /bin/bash "$agent"
+usermod -p '*' "$agent"
+chmod 750 "$agent_home"
+
+echo "== 2. 세션 실행기 aos-session (root 소유, clone과 무관하게 같은 사본을 쓴다)"
+install -d -m 755 -o root -g root /usr/local/lib/aos
+install -m 644 -o root -g root "$script_dir/run_checks.py" "$script_dir/sandbox_session.py" \
+    /usr/local/lib/aos/
+printf '#!/bin/sh\nexec python3 /usr/local/lib/aos/sandbox_session.py "$@"\n' > /usr/local/bin/aos-session
+chown root:root /usr/local/bin/aos-session
+chmod 755 /usr/local/bin/aos-session
+
+echo "== 3. agent가 쓸 Python 3.12"
+as_agent uv python install 3.12
+
+echo "== 4. 역할별 SSH 키를 만들고 git 계정에 역할을 고정"
+as_agent install -d -m 700 "$agent_home/.ssh" "$agent_home/.ssh/aos"
+kept=$(mktemp)
+grep -vE 'aos-git-role (impl|acceptance|review)"' "$authorized" > "$kept" || true
+for role in $roles; do
+    key=$(key_of "$role")
+    [ -e "$key" ] || as_agent ssh-keygen -q -t ed25519 -N '' -C "aos-$role" -f "$key"
+    printf 'command="aos-git-role %s",restrict %s\n' "$role" "$(cat "$key.pub")" >> "$kept"
+done
+# 파일 소유자와 권한을 유지한 채 내용만 바꾼다.
+cat "$kept" > "$authorized"
+rm -f "$kept"
+as_agent sh -c 'ssh-keygen -F localhost >/dev/null 2>&1 || ssh-keyscan -H localhost >> ~/.ssh/known_hosts 2>/dev/null'
+
+echo "== 5. 역할별 clone (없으면 만든다. 기본 키를 두지 않아 aos-session 밖에서는 push되지 않는다)"
+# 저장소에 main이 아직 없으면 clone이 비므로 사용자의 현재 브랜치를 체크아웃한다.
+branch=$(sudo -u "$owner" -H git -C "$work" branch --show-current)
+for role in $roles; do
+    clone=$agent_home/aos-$role
+    if [ ! -d "$clone/.git" ]; then
+        as_agent env GIT_SSH_COMMAND="$(ssh_with "$role")" \
+            git -c init.defaultBranch=main -c advice.detachedHead=false clone -q --no-checkout "$remote" "$clone"
+        as_agent git -C "$clone" config user.name "agent-$role"
+        as_agent git -C "$clone" config user.email "agent-$role@localhost"
+        as_agent git -C "$clone" switch -q --detach "origin/$branch" \
+            || { echo "저장소에 $branch 브랜치가 없습니다. 먼저 push하세요." >&2; exit 1; }
+        echo "  $clone: origin/$branch"
+    fi
+done
+
+echo "== 6. agent 권한 확인"
+# >>> 권한 확인 (tests/unit/test_agent_account_checks.py가 이 구간을 실행한다)
+failures=0
+not_applicable=0
+confirmed() { echo "  [확인] $1"; }
+failed() { echo "  [실패] $1"; failures=$((failures + 1)); }
+skipped() { echo "  [해당 없음] $1"; not_applicable=$((not_applicable + 1)); }
+denied() { # 설명 대상 명령... : 대상이 없으면 해당 없음. 있으면 agent로 실행해 실패해야 맞다
+    label=$1; target=$2; shift 2
+    if [ ! -e "$target" ]; then
+        skipped "$label (대상 없음: ${target:-명령})"
+    elif as_agent "$@" >/dev/null 2>&1; then
+        failed "$label"
+    else
+        confirmed "$label"
+    fi
+}
+expect() { # 설명 명령... : root로 실행해 성공해야 맞다
+    label=$1; shift
+    if "$@" >/dev/null 2>&1; then
+        confirmed "$label"
+    else
+        failed "$label"
+    fi
+}
+no_group_but_own() { [ "$agent_groups" = "$agent" ]; }
+no_sudo_rule() { LC_ALL=C sudo -l -U "$agent" 2>&1 | grep -q 'not allowed'; }
+password_locked() { [ "$(passwd -S "$agent" | cut -d' ' -f2)" = L ]; }
+no_docker_tcp() { ! ss -ltn | grep -qE ':(2375|2376)[[:space:]]'; }
+agent_can_run() { as_agent true; }
+in_agent_groups() { case " $agent_groups " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+not_in_group() { # 그룹 : id 결과로 판정한다. 시스템에 없는 그룹은 해당 없음
+    if ! getent group "$1" >/dev/null 2>&1; then
+        skipped "$agent가 $1 그룹에 없음 (시스템에 그룹 없음)"
+    elif in_agent_groups "$1"; then
+        failed "$agent가 $1 그룹에 있음"
+    else
+        confirmed "$agent가 $1 그룹에 없음"
+    fi
+}
+socket_closed() { # 경로 : 소유자, 그룹, 권한을 읽어 판정한다. 소켓에 접속하지 않는다.
+    socket=$1
+    if [ ! -e "$socket" ]; then
+        skipped "$socket 접근 불가 (소켓 없음)"
+        return 0
+    fi
+    set -- $(stat -Lc '%U %G %a' "$socket")
+    file_owner=$1; file_group=$2; file_mode=$3
+    evidence="$file_owner:$file_group $file_mode"
+    mode=$((0$file_mode))
+    if [ "$file_owner" = "$agent" ]; then
+        bits=$(((mode >> 6) & 7))
+    elif in_agent_groups "$file_group"; then
+        bits=$(((mode >> 3) & 7))
+    else
+        bits=$((mode & 7))
+    fi
+    # 권한 비트만으로는 ACL을 판정할 수 없으므로 ACL이 있으면 통과시키지 않는다.
+    case "$(ls -ldL "$socket")" in
+        ??????????+*) failed "$socket에 ACL이 있어 직접 확인 필요 ($evidence)" ;;
+        *)
+            if [ $((bits & 6)) -ne 0 ]; then
+                failed "$agent가 $socket에 접근 가능 ($evidence)"
+            else
+                confirmed "$agent가 $socket에 접근 불가 ($evidence)"
+            fi
+            ;;
+    esac
+}
+
+# agent를 찾지 못하면 여기서 멈춘다. 빈 그룹 목록으로 판정하지 않는다.
+agent_groups=$(id -nG "$agent")
+echo "  ($(id "$agent"))"
+# 아래 거부 항목의 전제다. agent로 실행 자체가 안 되면 거부 항목은 검증력이 없다.
+expect "agent로 명령 실행 가능" agent_can_run
+expect "그룹은 자기 그룹뿐 ($owner 포함 다른 그룹 없음)" no_group_but_own
+not_in_group lxd
+not_in_group docker
+not_in_group sudo
+not_in_group adm
+expect "sudoers 규칙 없음 (sudo -l -U $agent)" no_sudo_rule
+expect "비밀번호 잠김" password_locked
+expect "Docker TCP 포트(2375, 2376)가 열려 있지 않음" no_docker_tcp
+# lxc, docker는 실행하지 않는다. 실행 자체가 시스템을 바꿀 수 있으므로 id와 소켓 권한을 읽어 판정한다.
+socket_closed "$docker_socket"
+denied "sudo -n true" "$(command -v sudo)" sudo -n true
+denied "sudo -n -u git true (승인 명령 실행 불가)" "$(command -v sudo)" sudo -n -u git true
+denied "$owner 홈 목록 읽기" "$owner_home" ls "$owner_home"
+denied "$owner 작업 폴더 읽기" "$work" ls "$work"
+denied "$owner 작업 폴더에 쓰기" "$work" sh -c ": >> '$work/.agent-write-test'"
+denied "$owner의 .env 읽기" "$work/.env" cat "$work/.env"
+denied "$owner의 SSH 키 읽기" "$owner_home/.ssh/aos_git_ed25519" cat "$owner_home/.ssh/aos_git_ed25519"
+denied "git 계정의 authorized_keys 읽기" "$authorized" cat "$authorized"
+denied "러너 수정" "$repo/hooks/run_checks.py" sh -c ": >> '$repo/hooks/run_checks.py'"
+# 두 파일은 아직 없을 수 있다. 없어도 만들 수 없어야 하므로 대상은 폴더다.
+denied "CI 기록 수정" "$repo/ci" sh -c ": >> '$repo/ci/history.jsonl'"
+denied "승인 파일 작성" "$repo/ci" sh -c ": >> '$repo/ci/approvals.jsonl'"
+denied "세션 실행기 수정" "$session_runner" sh -c ": >> '$session_runner'"
+denied "역할 고정 명령 수정" "$git_home/git-shell-commands/aos-git-role" sh -c ": >> '$git_home/git-shell-commands/aos-git-role'"
+[ "$not_applicable" -eq 0 ] || echo "  해당 없음 $not_applicable건은 대상이 없어 검증하지 않았다."
+# <<< 권한 확인
+[ "$failures" -eq 0 ] || {
+    echo "권한 확인 실패 $failures건. agent로 세션을 열지 마세요." >&2
+    exit 1
+}
+
+echo "== 7. 역할별 push 시험 (임시 저장소, 끝나면 지운다)"
+sh "$script_dir/verify_roles.sh"
+
+echo
+echo "완료. 세션은 다음처럼 연다 (역할 키 하나만 읽을 수 있다):"
+echo "  sudo -iu $agent"
+echo "  aos-session --role impl --clone ~/aos-impl -- claude"
+echo "Claude Code는 agent 계정에 따로 설치하고 로그인한다. $owner의 인증 정보를 복사하지 않는다."
