@@ -5,8 +5,10 @@ description = "AI Orchestration System"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "alembic>=1.13",
     "fastapi>=0.115",
     "pydantic-settings>=2.5",
+    "sqlalchemy>=2.0",
     "uvicorn>=0.30",
 ]
 
@@ -31,3 +33,6 @@ extend-exclude = ["docs"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+"migrations/versions/*" = ["E501"]

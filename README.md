@@ -7,6 +7,7 @@
 ```bash
 cp .env.example .env
 uv sync
+uv run alembic upgrade head
 uv run uvicorn app.main:app --port 8020
 uv run pytest
 uv run ruff check .
@@ -17,6 +18,8 @@ uv run ruff check .
 ```bash
 cp .env.example .env
 mkdir -p data vault-test
-docker compose up -d --build
+docker compose build
+docker compose run --rm aos alembic upgrade head
+docker compose up -d
 curl http://127.0.0.1:8020/api/v1/health
 ```
