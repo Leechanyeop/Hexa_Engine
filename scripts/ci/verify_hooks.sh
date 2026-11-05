@@ -6,6 +6,10 @@ set -u
 remote=$1
 repo=$2
 mode=${3:-}
+[ -x "$repo/hooks/pre-receive" ] && [ -r "$repo/hooks/run_checks.py" ] || {
+    echo "hook이 설치되어 있지 않습니다: $repo" >&2
+    exit 2
+}
 work=$(mktemp -d)
 failures=0
 stamp=$(date +%s)

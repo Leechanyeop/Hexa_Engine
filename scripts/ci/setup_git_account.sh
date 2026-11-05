@@ -18,6 +18,8 @@ git_home=/home/git
 repo=$git_home/Haxa_Engine.git
 test_repo=$git_home/hook-test.git
 key=$owner_home/.ssh/aos_git_ed25519
+# git 계정이 읽을 수 없는 저장소 폴더에서 명령이 돌지 않게 한다.
+cd /
 
 [ -e "$old_repo/HEAD" ] || { echo "기존 저장소가 없습니다: $old_repo" >&2; exit 1; }
 [ ! -e "$repo" ] || { echo "이미 있습니다: $repo" >&2; exit 1; }
