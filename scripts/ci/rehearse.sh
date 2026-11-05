@@ -17,7 +17,9 @@ set -eu
 
 src=$(cd "$(dirname "$0")/../.." && pwd)
 owner=blackhood
-owner_home=/home/$owner
+owner_id=1000
+homes=/home
+owner_home=$homes/$owner
 work=$owner_home/HexadSystems/Haxa_Engine
 repo=/home/git/Haxa_Engine.git
 log=/tmp/rehearsal-main.log
@@ -63,7 +65,34 @@ echo "== 준비: sshd, 사용자 계정, 저장소, 시험 대상"
 mkdir -p /run/sshd
 ssh-keygen -A >/dev/null
 /usr/sbin/sshd
-useradd -m -u 1000 -s /bin/bash "$owner"
+# >>> 소유자 계정 (tests/unit/test_rehearsal.py가 이 구간을 실행한다)
+# 호스트 소유자와 같은 1000:1000을 쓴다. ubuntu:26.04에는 기본 사용자 ubuntu(1000:1000)와 그 홈이 있어 비운다.
+# 앞으로 만들 이름이 이미 있으면 지우지 않고 멈춘다. useradd는 홈이 있으면 경고만 내고 소유자를 바꾸지 않는다.
+for name in "$owner" git agent-impl agent-acceptance agent-review; do
+    if getent passwd "$name" >/dev/null || getent group "$name" >/dev/null || [ -e "$homes/$name" ]; then
+        echo "이미지에 이미 있습니다: $name (계정, 그룹 또는 $homes/$name). 예행을 멈춥니다." >&2
+        exit 3
+    fi
+done
+occupant=$(getent passwd "$owner_id" | cut -d: -f1)
+if [ -n "$occupant" ]; then
+    echo "이미지의 사용자 $occupant(UID $owner_id)와 그 홈을 지운다"
+    userdel -r "$occupant"
+fi
+# userdel은 사용자와 이름이 다른 그룹을 남긴다. 남겨 두면 useradd가 다른 GID를 조용히 고른다.
+occupant_group=$(getent group "$owner_id" | cut -d: -f1)
+if [ -n "$occupant_group" ]; then
+    echo "이미지의 그룹 $occupant_group(GID $owner_id)을 지운다"
+    groupdel "$occupant_group"
+fi
+groupadd -g "$owner_id" "$owner"
+useradd -m -u "$owner_id" -g "$owner_id" -s /bin/bash "$owner"
+owner_ids="$(id -u "$owner"):$(id -g "$owner") $(stat -c '%u:%g' "$owner_home")"
+[ "$owner_ids" = "$owner_id:$owner_id $owner_id:$owner_id" ] || {
+    echo "$owner의 번호가 예상과 다릅니다 (계정 UID:GID, 홈 소유자): $owner_ids" >&2
+    exit 3
+}
+# <<< 소유자 계정
 chmod 750 "$owner_home"
 echo "$owner ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/rehearsal
 chmod 440 /etc/sudoers.d/rehearsal
