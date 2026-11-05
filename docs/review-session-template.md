@@ -1,11 +1,11 @@
 # 리뷰·공격 실험 세션 양식
 
-리뷰 세션과 공격 실험은 `agent` 계정에서 `aos-session`의 Landlock 격리 안에, 독립 clone으로만 실행한다. subagent로 실행하지 않는다. 이유는 `docs/decisions.md`의 "uv Python 사고"와 "AI 세션은 agent 계정에서 연다"에 있다.
+리뷰 세션과 공격 실험은 `agent-review` 계정에서 `aos-session`의 Landlock 격리 안에, 독립 clone으로만 실행한다. subagent로 실행하지 않는다. 이유는 `docs/decisions.md`의 "uv Python 사고"와 "AI 세션은 역할별 agent 계정에서 연다"에 있다.
 
 ## 시작
 
 ```bash
-sudo -iu agent
+sudo -iu agent-review
 cd ~/aos-review && aos-session --role review --clone ~/aos-review -- sh -c 'git fetch -q origin && git switch -c review/<주제> origin/<대상 브랜치>'
 aos-session --role review --clone ~/aos-review -- claude --setting-sources project,local
 ```
@@ -23,8 +23,8 @@ aos-session --role review --clone ~/aos-review -- claude --setting-sources proje
 
 **격리로 막지 못하는 것**
 
-- **Docker:** Landlock은 소켓 연결을 막지 않는다. 세션을 `blackhood`에서 열면 격리 안에서도 Docker로 격리를 벗어날 수 있다. `agent`에서 열면 그룹이 없어 Docker 소켓에 접속되지 않는다.
-- **Claude Code 설정:** `~/.claude`에 쓸 수 있으므로 설정과 다른 세션 기록을 바꿀 수 있다. 지시문으로 금지한다.
+- **Docker:** Landlock은 소켓 연결을 막지 않는다. 세션을 `blackhood`에서 열면 격리 안에서도 Docker로 격리를 벗어날 수 있다. `agent-review`에서 열면 그룹이 없어 Docker 소켓에 접속되지 않는다.
+- **Claude Code 설정:** `agent-review`의 `~/.claude`에 쓸 수 있으므로 리뷰 계정의 설정과 이전 리뷰 세션 기록을 바꿀 수 있다. 지시문으로 금지한다. 다른 역할의 `~/.claude`는 계정이 달라 읽거나 쓰지 못한다.
 - **네트워크:** 파일만 제한한다.
 
 ## 지시문에 넣을 조항

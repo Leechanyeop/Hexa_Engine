@@ -31,14 +31,17 @@
 - **문서 반영:** `CLAUDE.md`
 - **사용자 지시:** 2026-11-05
 
-### AI 세션은 agent 계정에서 연다
+### AI 세션은 역할별 agent 계정에서 연다
 
-- **규칙:** `blackhood`는 `docker` 그룹을 유지한다(`lxd`는 사고 후 탈퇴했다. 위 "LXD 사고" 참고). 대신 모든 Claude Code 세션(구현, 인수 테스트, 리뷰)은 전용 `agent` 계정에서 연다. `agent`는 자기 그룹 외의 그룹과 sudo가 없고 비밀번호가 잠겨 있으며, 자기 홈의 clone에서만 작업하고 SSH 키로 `git@localhost`에 push한다. 세션은 `aos-session --role <역할> --clone ~/aos-<역할> -- claude`로 시작한다.
+- **규칙:** `blackhood`는 `docker` 그룹을 유지한다(`lxd`는 사고 후 탈퇴했다. 위 "LXD 사고" 참고). 대신 모든 Claude Code 세션은 역할의 계정에서 연다: 구현은 `agent-impl`, 인수 테스트는 `agent-acceptance`, 리뷰는 `agent-review`. 세 계정은 자기 그룹 외의 그룹과 sudo가 없고 비밀번호가 잠겨 있으며, 자기 홈의 clone에서만 작업하고 자기 역할의 SSH 키 하나로 `git@localhost`에 push한다. 세션은 `aos-session --role <역할> --clone ~/aos-<역할> -- claude`로 시작하고, `aos-session`은 그 계정에 없는 역할로 시작하지 않는다.
+- **계정 분리 변경 (2026-11-05):** 처음에는 `agent` 계정 하나에 세 키를 두고 `aos-session`의 Landlock으로만 나눴다. `aos-session` 없이 연 세션이 세 키를 모두 쓸 수 있어 사용자 지시로 계정을 나눴다. 호스트에 `agent` 계정을 만들기 전이라 옮길 것은 없다.
 - **이유:** 사용자 결정. `docker` 그룹은 sudo 없이 root에 준하는 권한을 주어 계정 분리를 우회할 수 있고, 다른 프로젝트에도 쓰여 `blackhood`에서 뺄 수 없다.
-- **Phase 2:** Docker가 필요해지면 `agent`를 `docker` 그룹에 넣지 않고 `agent`용 rootless Docker를 쓴다.
-- **권한 확인 방식:** 그룹은 `id` 결과로, Docker 소켓은 소유자·그룹·권한을 읽어 판정하고 소켓에 접속하지 않는다(ACL이 있으면 실패로 본다). 확인 대상이 없으면 `[확인]`이 아니라 `[해당 없음]`으로 따로 표시한다. 사용자 지시 (2026-11-05). `docker ps` 제거, 거부 항목의 전제인 "agent로 명령 실행 가능" 추가, ACL 처리는 구현 쪽 결정이다.
-- **구현 상태:** 스크립트만 있다. 사용자가 `scripts/ci/setup_agent_account.sh`를 실행하기 전까지 세션은 `blackhood`에서 돈다.
-- **한계:** 네트워크는 막지 않는다. `agent`도 localhost의 서비스(`aas-app`, Postgres, Portainer 등)에 접속할 수 있고, 각 서비스의 인증에 의존한다. Claude Code는 `agent`에 따로 설치하고 로그인해야 한다.
+- **Phase 2:** Docker가 필요해지면 agent 계정을 `docker` 그룹에 넣지 않고 해당 계정용 rootless Docker를 쓴다.
+- **권한 확인 방식:** 그룹은 `id` 결과로, Docker 소켓은 소유자·그룹·권한을 읽어 판정하고 소켓에 접속하지 않는다(ACL이 있으면 실패로 본다). 확인 대상이 없으면 `[확인]`이 아니라 `[해당 없음]`으로 따로 표시한다. 사용자 지시 (2026-11-05). `docker ps` 제거, 거부 항목의 전제인 "이 계정으로 명령 실행 가능" 추가, ACL 처리는 구현 쪽 결정이다.
+- **거부 확인 추가 (2026-11-05, 사용자 지시):** 계정마다 `/tmp/claude-*`, `~/.local/state/claude-token-manager/`, 다른 역할 계정의 홈과 키를 읽을 수 없는지 확인한다. 쓰기 시도가 성공하면 시도로 생긴 파일을 지우고 그 사실을 출력한다. **구현 쪽 결정:** 시도 전부터 있던 파일(CI 기록, 러너)은 지우지 않고 그 사실을 출력한다. `/tmp/claude-*`는 파일도 대상으로 삼고 그 계정 자신의 기록은 뺀다. 폴더는 목록과 안의 파일을 따로 판정한다. 지우지 못하면 실패로 센다.
+- **`setup_git_account.sh` 사전 확인 (2026-11-05, 사용자 지시):** 아무것도 바꾸기 전에 `sshd -T`로 `AllowUsers`, `AllowGroups`, `PubkeyAuthentication`을 확인하고, 단계별 복구 절차를 머리말에 둔다. **구현 쪽 결정:** `DenyUsers`, `DenyGroups`, 22번 포트와 수신 여부도 확인한다. 하나라도 어긋나면 5단계 SSH 접속에서 실패하기 때문이다. `-C user=git,host=localhost,addr=127.0.0.1`로 `Match` 블록을 반영해 읽는다.
+- **구현 상태:** 스크립트만 있다. 사용자가 `scripts/ci/setup_agent_account.sh`를 실행하기 전까지 세션은 `blackhood`에서 돈다. 컨테이너 예행은 사용자가 `scripts/ci/rehearse.sh`로 실행한다.
+- **한계:** 네트워크는 막지 않는다. agent 계정도 localhost의 서비스(`aas-app`, Postgres, Portainer 등)에 접속할 수 있고, 각 서비스의 인증에 의존한다. Claude Code는 세 계정에 각각 설치하고 로그인해야 한다.
 - **문서 반영:** `CLAUDE.md`, README, `docs/review-session-template.md`
 - **사용자 승인:** 2026-11-05
 
@@ -48,17 +51,17 @@
 
   | 키 | 위치 | push 가능 | main |
   | --- | --- | --- | --- |
-  | `acceptance` | `agent` | `acceptance/*`만 | 불가 |
-  | `review` | `agent` | `review/*`만 | 불가 |
-  | `impl` | `agent` | 그 밖의 브랜치 | PASS와 승인이 있을 때 |
+  | `acceptance` | `agent-acceptance` | `acceptance/*`만 | 불가 |
+  | `review` | `agent-review` | `review/*`만 | 불가 |
+  | `impl` | `agent-impl` | 그 밖의 브랜치 | PASS와 승인이 있을 때 |
   | `owner` | `blackhood` | 그 밖의 브랜치 | PASS와 승인이 있을 때 |
 
 - **이유:** 사용자 결정. `acceptance/` 브랜치를 이름으로만 구분하면 구현 세션이 그 이름으로 push해 D7을 지나갈 수 있었다.
 - **구현 쪽 해석 (승인 조건에 없던 세부):** "acceptance 키만 `acceptance/*`에"를 양방향으로 해석했다. acceptance·review 키는 자기 브랜치 밖으로 push하지 못하고, `owner`를 포함한 다른 키는 그 브랜치에 push하지 못한다. `owner` 키는 기존 `blackhood` 작업 폴더가 저장소를 계속 쓰기 위해 유지한다. 태그 push는 어떤 키도 허용하지 않는다.
-- **역할별 키 읽기:** 세 키가 모두 `agent` 홈에 있으므로, 세션이 다른 역할의 키를 읽지 못하는 것은 `aos-session`의 Landlock 덕분이다. clone에 기본 키를 두지 않아 `aos-session` 밖에서는 push가 실패한다.
-- **한계:** `aos-session` 없이 `agent`로 바로 연 세션은 세 키를 모두 읽고 `ssh -i`로 쓸 수 있다. 지시문과 절차로만 막는다. 세 역할이 `~/.claude`를 함께 쓰므로 세션 기록을 통해 다른 역할의 내용을 볼 수 있고 설정을 바꿀 수 있다. 역할은 ref만 제한하고 파일 내용은 제한하지 않는다(`acceptance/*`에 구현 코드를 올리는 것을 막지 않는다). 모두 막으려면 역할마다 계정을 나눠야 한다.
+- **역할별 키 읽기:** 키가 계정마다 하나씩 있고 홈이 750이므로, `aos-session` 없이 연 세션도 파일 권한으로 다른 역할의 키를 읽지 못한다. `aos-session`의 Landlock은 그 위에 더해진다. 키가 기본 경로에 없어 `aos-session` 밖에서 그냥 `git push`하면 실패하지만, 자기 키는 `ssh -i`로 쓸 수 있다.
+- **한계:** 역할은 push할 ref만 제한하고 파일 내용과 읽기는 제한하지 않는다. `acceptance/*`에 구현 코드를 올리는 것을 막지 않고, 어느 역할이든 저장소의 모든 브랜치를 fetch할 수 있으며 `/home/git`의 저장소와 CI 기록도 읽을 수 있다. 따라서 인수 테스트 세션이 구현 코드를 읽지 않는 것은 계정 분리가 아니라 지시문으로 지킨다. `aos-session` 없이 연 세션은 Landlock이 없으므로 자기 계정의 범위 안에서는 제한 없이 쓴다.
 - **문서 반영:** `CLAUDE.md`, README
-- **사용자 승인:** 2026-11-05 (구현 쪽 해석 제외)
+- **사용자 승인:** 2026-11-05 (구현 쪽 해석 제외). 계정 분리 변경은 2026-11-05 사용자 지시
 
 ### L2가 없는 커밋은 이유가 있어야 승인한다
 

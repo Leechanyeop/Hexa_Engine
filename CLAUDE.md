@@ -46,7 +46,7 @@
 | 구현 세션 | 기능 구현, 단위 테스트(`tests/unit/` 등) 작성 | `tests/acceptance/` 수정·삭제·skip 처리 |
 | 리뷰 세션 | diff를 완료 조건과 대조, 경계값·잘못된 입력·동시성·권한 우회를 시도, 결함은 실패하는 테스트로 증명해 `tests/review/`에 제출 | 구현 코드 수정, 기존 테스트를 통과하도록 변경 |
 
-- 모든 세션은 `agent` 계정에서 `aos-session --role <impl|acceptance|review> --clone ~/aos-<역할> -- claude`로 연다. `agent`는 sudo, docker, lxd가 없고, 세션은 자기 역할의 SSH 키만 읽는다. acceptance 키는 `acceptance/*`, review 키는 `review/*`에만 push하고, impl 키는 그 두 곳에 push하지 못한다.
+- 모든 세션은 역할의 계정(`agent-impl`, `agent-acceptance`, `agent-review`)에서 `aos-session --role <impl|acceptance|review> --clone ~/aos-<역할> -- claude`로 연다. 세 계정은 sudo, docker, lxd가 없고, 계정마다 자기 역할의 SSH 키 하나만 있으며 서로의 홈을 읽지 못한다. acceptance 키는 `acceptance/*`, review 키는 `review/*`에만 push하고, impl 키는 그 두 곳에 push하지 못한다.
 - 인수 테스트가 명세와 맞지 않는다고 판단되면 구현 세션은 테스트를 고치지 않고 사용자에게 보고한다.
 - 리뷰 세션의 결함 주장에는 실패 테스트, 재현 절차, 측정값 중 하나가 반드시 따라야 한다.
 - 리뷰 세션과 공격 실험 세션은 subagent로 실행하지 않는다. 지시문은 `docs/review-session-template.md`의 양식을 쓴다.
