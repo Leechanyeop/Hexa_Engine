@@ -1,4 +1,9 @@
+import math
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from itertools import count
 from typing import Literal, Protocol
 
 from pydantic import BaseModel, ValidationError
@@ -10,14 +15,27 @@ class Message(BaseModel):
 
 
 @dataclass(frozen=True)
+class AttemptUsage:
+    """서버 측 fallback에서 시도 하나가 쓴 양."""
+
+    model: str
+    input_tokens: int
+    output_tokens: int
+    cost_usd: float
+
+
+@dataclass(frozen=True)
 class LLMResult:
     text: str
     parsed: BaseModel | None
+    # 토큰과 비용은 이 호출의 모든 시도를 합한 값이다.
     input_tokens: int
     output_tokens: int
     cost_usd: float
     # 실제로 응답한 모델. 서버 측 fallback이 동작하면 요청한 모델과 다를 수 있다.
     model: str
+    # 서버 측 fallback이 동작했을 때만 시도별 내역이 들어간다.
+    attempts: tuple[AttemptUsage, ...] = ()
 
 
 class LLMClient(Protocol):
@@ -44,12 +62,14 @@ class LLMError(Exception):
         output_tokens: int = 0,
         cost_usd: float = 0.0,
         model: str | None = None,
+        attempts: tuple[AttemptUsage, ...] = (),
     ) -> None:
         super().__init__(message)
         self.input_tokens = input_tokens
         self.output_tokens = output_tokens
         self.cost_usd = cost_usd
         self.model = model
+        self.attempts = attempts
 
 
 class LLMConfigError(LLMError):
@@ -95,6 +115,7 @@ def parse_structured(
     output_tokens: int,
     cost_usd: float,
     model: str,
+    attempts: tuple[AttemptUsage, ...] = (),
 ) -> BaseModel | None:
     if schema is None:
         return None
@@ -107,4 +128,37 @@ def parse_structured(
             output_tokens=output_tokens,
             cost_usd=cost_usd,
             model=model,
+            attempts=attempts,
         ) from exc
+
+
+def parse_retry_after(headers: Mapping[str, str]) -> float | None:
+    """retry-after의 초 값. 없거나 숫자가 아니거나 유한한 양수가 아니면 None이다."""
+    try:
+        value = float(headers["retry-after"])
+    except (KeyError, ValueError):
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+_attempt_counter: ContextVar[Iterator[int] | None] = ContextVar("llm_attempt", default=None)
+
+
+@contextmanager
+def attempt_scope() -> Iterator[None]:
+    """바깥 generate 호출 하나의 시도 번호 범위. 이미 범위 안이면 그 번호를 이어 쓴다."""
+    if _attempt_counter.get() is not None:
+        yield
+        return
+    token = _attempt_counter.set(count(1))
+    try:
+        yield
+    finally:
+        _attempt_counter.reset(token)
+
+
+def next_attempt() -> int:
+    counter = _attempt_counter.get()
+    if counter is None:
+        raise RuntimeError("attempt_scope 밖에서 시도 번호를 요청했습니다")
+    return next(counter)

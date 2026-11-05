@@ -38,15 +38,14 @@ def load_model_config(path: Path) -> ModelConfig:
 
     roles: dict[str, RoleModel] = {}
     for role, target in raw.get("roles", {}).items():
+        if not isinstance(target, str):
+            raise LLMConfigError(f"역할 {role}의 값이 '제공사/모델' 형식이 아닙니다: {target}")
         provider, separator, model = target.partition("/")
         if not separator or not model or provider not in SUPPORTED_PROVIDERS:
             raise LLMConfigError(f"역할 {role}의 값이 '제공사/모델' 형식이 아닙니다: {target}")
         roles[role] = RoleModel(provider, model)
 
-    prices = {
-        model: ModelPrice(input=price["input"], output=price["output"])
-        for model, price in raw.get("prices", {}).items()
-    }
+    prices = {model: _parse_price(model, price) for model, price in raw.get("prices", {}).items()}
     for role, target in roles.items():
         if target.model not in prices:
             raise LLMConfigError(f"역할 {role}의 모델 {target.model} 가격이 없습니다")
@@ -58,6 +57,17 @@ def load_model_config(path: Path) -> ModelConfig:
         anthropic_effort=anthropic_options.get("effort"),
         anthropic_fallbacks=anthropic_options.get("fallbacks"),
     )
+
+
+def _parse_price(model: str, price: object) -> ModelPrice:
+    values = [price.get(key) for key in ("input", "output")] if isinstance(price, dict) else [None]
+    # bool은 int의 하위 타입이라 따로 거른다.
+    if len(values) != 2 or not all(
+        isinstance(value, int | float) and not isinstance(value, bool) and value >= 0
+        for value in values
+    ):
+        raise LLMConfigError(f"모델 {model}의 가격은 0 이상의 숫자 input, output이어야 합니다")
+    return ModelPrice(input=values[0], output=values[1])
 
 
 @dataclass

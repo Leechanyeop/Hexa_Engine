@@ -1,13 +1,21 @@
 import asyncio
 import json
+from pathlib import Path
 
 import pytest
 from pydantic import BaseModel
 from sqlalchemy import select
 
-from app.ai.client import LLMRefusalError, LLMTransientError, Message
+from app.ai.client import (
+    AttemptUsage,
+    LLMRefusalError,
+    LLMResult,
+    LLMTransientError,
+    Message,
+)
 from app.ai.fake import FakeLLMClient
 from app.ai.logged import LoggedLLMClient
+from app.ai.registry import load_model_config
 from app.ai.retry import RetryingLLMClient
 from app.models import AICallLog, Project
 from app.models.enums import PipelineStep
@@ -125,3 +133,103 @@ def test_no_transaction_is_open_during_llm_call(logged, write_session_factory):
     with write_session_factory() as session:
         names = session.scalars(select(Project.name)).all()
     assert "동시 쓰기" in names
+
+
+def rows(session_factory) -> list[AICallLog]:
+    with session_factory() as session:
+        return list(session.scalars(select(AICallLog).order_by(AICallLog.attempt)).all())
+
+
+async def _no_sleep(_delay: float) -> None:
+    return None
+
+
+def test_each_attempt_is_a_row_numbered_across_retries(
+    session_factory, write_session_factory, run_id, tmp_path
+):
+    fake = FakeLLMClient(responses=[LLMTransientError("일시적"), "성공"])
+    logged = LoggedLLMClient(
+        fake, write_session_factory, tmp_path / "p", run_id=run_id, step=PipelineStep.DRAFT
+    )
+    client = RetryingLLMClient(logged, sleep=_no_sleep)
+
+    asyncio.run(client.generate("s", [Message(role="user", content="u")]))
+
+    first, second = rows(session_factory)
+    assert (first.attempt, first.input_tokens, first.cost_usd) == (1, 0, 0.0)
+    assert "일시적" in first.error
+    assert (second.attempt, second.error, second.input_tokens) == (2, None, 100)
+
+
+def test_next_generate_starts_attempts_again(
+    session_factory, write_session_factory, run_id, tmp_path
+):
+    fake = FakeLLMClient(responses=["a", "b"])
+    logged = LoggedLLMClient(
+        fake, write_session_factory, tmp_path / "p", run_id=run_id, step=PipelineStep.DRAFT
+    )
+    client = RetryingLLMClient(logged, sleep=_no_sleep)
+    message = [Message(role="user", content="u")]
+
+    asyncio.run(client.generate("s", message))
+    asyncio.run(client.generate("s", message))
+
+    assert [row.attempt for row in rows(session_factory)] == [1, 1]
+
+
+def test_fallback_attempts_are_separate_rows_with_actual_models(
+    session_factory, write_session_factory, run_id, tmp_path
+):
+    attempts = (
+        AttemptUsage("first-model", 10, 1, 0.5),
+        AttemptUsage("second-model", 20, 2, 0.25),
+    )
+
+    class Fallback(FakeLLMClient):
+        async def generate(self, *args, **kwargs):
+            return LLMResult(
+                text="x",
+                parsed=None,
+                input_tokens=30,
+                output_tokens=3,
+                cost_usd=0.75,
+                model="second-model",
+                attempts=attempts,
+            )
+
+    logged = LoggedLLMClient(
+        Fallback(responses=[]),
+        write_session_factory,
+        tmp_path / "p",
+        run_id=run_id,
+        step=PipelineStep.DRAFT,
+    )
+
+    asyncio.run(logged.generate("s", [Message(role="user", content="u")]))
+
+    first, second = rows(session_factory)
+    assert (first.attempt, first.model, first.cost_usd) == (1, "first-model", 0.5)
+    assert first.error == "fallback: 다음 모델로 전환"
+    assert (second.attempt, second.model, second.error) == (2, "second-model", None)
+
+
+def test_project_config_keeps_fallback_off():
+    config = load_model_config(Path(__file__).resolve().parents[2] / "config" / "models.toml")
+    assert config.anthropic_fallbacks is None
+
+
+def test_schema_retry_attempts_keep_their_own_usage(
+    session_factory, write_session_factory, run_id, tmp_path
+):
+    fake = FakeLLMClient(responses=["형식 오류", Sample(name="a")])
+    logged = LoggedLLMClient(
+        fake, write_session_factory, tmp_path / "p", run_id=run_id, step=PipelineStep.DRAFT
+    )
+    client = RetryingLLMClient(logged, sleep=_no_sleep)
+
+    asyncio.run(client.generate("s", [Message(role="user", content="u")], Sample))
+
+    first, second = rows(session_factory)
+    assert (first.attempt, first.input_tokens) == (1, 100)
+    assert "LLMSchemaError" in first.error
+    assert (second.attempt, second.input_tokens, second.error) == (2, 100, None)

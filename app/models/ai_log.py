@@ -24,6 +24,7 @@ class AICallLog(Base):
     run_id: Mapped[str] = mapped_column(ForeignKey("pipeline_runs.id"), index=True)
     agent_run_id: Mapped[str | None] = mapped_column(ForeignKey("agent_runs.id"), index=True)
     step: Mapped[PipelineStep] = mapped_column(enum_type(PipelineStep))
+    attempt: Mapped[int] = mapped_column(default=1, server_default="1")
     provider: Mapped[str] = mapped_column(String(32))
     model: Mapped[str] = mapped_column(String(100))
     prompt_hash: Mapped[str] = mapped_column(String(64))

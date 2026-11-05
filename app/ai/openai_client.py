@@ -12,6 +12,7 @@ from app.ai.client import (
     LLMTruncatedError,
     Message,
     ModelPrice,
+    parse_retry_after,
     parse_structured,
 )
 
@@ -56,10 +57,14 @@ class OpenAIClient:
                 store=False,
             )
         except openai.RateLimitError as exc:
-            raise LLMTransientError(str(exc), retry_after=_retry_after(exc)) from exc
+            raise LLMTransientError(
+                str(exc), retry_after=parse_retry_after(exc.response.headers)
+            ) from exc
         except openai.APIStatusError as exc:
             if exc.status_code >= 500:
-                raise LLMTransientError(str(exc)) from exc
+                raise LLMTransientError(
+                    str(exc), retry_after=parse_retry_after(exc.response.headers)
+                ) from exc
             raise LLMError(str(exc)) from exc
         except openai.APIConnectionError as exc:
             raise LLMTransientError(str(exc)) from exc
@@ -108,10 +113,3 @@ def _text_format(schema: type[BaseModel]) -> dict[str, Any]:
         "schema": openai.pydantic_function_tool(schema)["function"]["parameters"],
         "strict": True,
     }
-
-
-def _retry_after(exc: openai.APIStatusError) -> float | None:
-    try:
-        return float(exc.response.headers["retry-after"])
-    except (KeyError, ValueError):
-        return None

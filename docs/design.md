@@ -361,6 +361,8 @@ class LLMClient(Protocol):
 - 역할 매핑은 설정 파일에서 정한다: `designer: anthropic/<model>`, `reviewer: openai/<model>`. 모델명은 코드에 하드코딩하지 않는다.
 - 재시도: 네트워크·429·5xx 오류는 지수 백오프로 최초 1회 + 재시도 최대 3회 = 최대 4회 호출한다. 스키마 파싱 실패는 최초 1회 + 재요청 1회 = 최대 2회 호출 후 실패 처리. 거절과 `max_tokens` 잘림은 재시도하지 않는다.
 - SDK 자체 재시도는 끄고, 시도마다 `AICallLog` 한 행을 남긴다(시도 번호, 실제 응답 모델, 오류, 토큰, 비용).
+- `retry-after`는 일시적 오류 전체(429, 5xx)에서 따르되, 유한한 양수만 인정하고 대기는 120초를 넘지 않는다.
+- **Anthropic 서버 측 fallback은 기본값 끄기다.** 거절은 위 규칙대로 재시도 없이 실패 처리한다. `config/models.toml`의 `[anthropic] fallbacks = "default"`로 켤 수 있고, 켜면 서버 안의 시도도 각각 `AICallLog` 한 행이 되며 `model`에 그 시도의 실제 모델이 남는다.
 
 ### 공개 계약: LLMClient (MVP 1-2)
 
@@ -374,10 +376,10 @@ class LLMClient(Protocol):
 | `LLMResult` | `text`, `parsed`, `input_tokens`, `output_tokens`, `cost_usd`, `model`. `model`은 실제로 응답한 모델이다 |
 | `ModelPrice(input, output)` | 100만 토큰당 USD. 비용은 `(입력 토큰 × input + 출력 토큰 × output) / 1,000,000` |
 | `LLMError` | 재시도하지 않는 실패의 기반 클래스. `input_tokens`, `output_tokens`, `cost_usd`, `model` 속성을 가진다 |
-| `LLMTransientError` | 네트워크 오류, 429, 5xx. `LLMError`의 하위 클래스 |
+| `LLMTransientError` | 네트워크 오류, 429, 5xx. `LLMError`의 하위 클래스. `retry_after` 속성은 응답 헤더의 유한한 양수 값 또는 `None` |
 | `LLMSchemaError` | 응답이 `response_schema`를 통과하지 못함 |
 | `LLMRefusalError` | 모델이 거절함 |
-| `LLMTruncatedError` | `max_tokens`에 걸려 잘림 |
+| `LLMTruncatedError` | `max_tokens`나 문맥 한도(`model_context_window_exceeded`)로 잘림 |
 | `LLMConfigError` | 모델 설정이나 API 키 문제 |
 
 **클라이언트**
@@ -387,8 +389,8 @@ class LLMClient(Protocol):
 | `app.ai.fake.FakeLLMClient` | `FakeLLMClient(responses=[…], input_tokens=, output_tokens=, cost_usd=, model=)` (`responses` 외 선택) | 항목을 순서대로 돌려준다. 문자열이나 `BaseModel`은 응답 텍스트, 예외는 그대로 던진다. 받은 호출은 `.calls`에 쌓인다 |
 | `app.ai.anthropic_client.AnthropicClient` | 키워드 전용 `api_key`, `model`, `prices`(모델명 → `ModelPrice`), `timeout_sec`, `http_client` | `provider = "anthropic"`. 거절·잘림·스키마 실패를 위 오류로 바꾼다 |
 | `app.ai.openai_client.OpenAIClient` | 키워드 전용 `api_key`, `model`, `price`, `timeout_sec`, `http_client` | `provider = "openai"`. 같은 `LLMResult`와 오류를 쓴다 |
-| `app.ai.retry.RetryingLLMClient` | `RetryingLLMClient(inner, sleep=비동기 함수)` | 일시적 오류는 최초 1회 + 재시도 최대 3회 = 최대 4회 호출한다. 대기는 지수 백오프로 커진다. 스키마 실패는 최초 1회 + 재요청 1회 = 최대 2회 호출한다. 거절과 잘림은 다시 보내지 않는다 |
-| `app.ai.logged.LoggedLLMClient` | `LoggedLLMClient(inner, write_session_factory, prompt_log_dir, *, run_id, step, agent_run_id=None)` | 시도 한 번마다 `AICallLog` 한 행을 남긴다. `LLMError`로 실패한 시도도 `error`와 사용량을 남긴다. 프롬프트 원문은 `<prompt_log_dir>/<prompt_hash>.json`에 저장한다 |
+| `app.ai.retry.RetryingLLMClient` | `RetryingLLMClient(inner, sleep=비동기 함수)` | 일시적 오류는 최초 1회 + 재시도 최대 3회 = 최대 4회 호출한다. 대기는 지수 백오프로 커지고, `retry_after`가 더 길면 그 값을 따르되 120초를 넘지 않는다. 스키마 실패는 최초 1회 + 재요청 1회 = 최대 2회 호출한다. 거절과 잘림은 다시 보내지 않는다 |
+| `app.ai.logged.LoggedLLMClient` | `LoggedLLMClient(inner, write_session_factory, prompt_log_dir, *, run_id, step, agent_run_id=None)` | 시도 한 번마다 `AICallLog` 한 행을 남긴다. `LLMError`로 실패한 시도는 `error`와 사용량을, 그 밖의 예외와 취소는 `error`와 사용량 0을 남긴다(취소의 `error`는 `cancelled`). 프롬프트 원문은 `<prompt_log_dir>/<prompt_hash>.json`에 저장한다 |
 
 `http_client`는 `httpx2.AsyncClient`다. `write_session_factory`는 `app.db.make_session_factory(app.db.make_engine(url), write=True)`로 만든다. `run_id`는 2장의 `PipelineRun.id`이고 `step`은 `app.models.enums.PipelineStep`이다.
 
@@ -399,8 +401,8 @@ class LLMClient(Protocol):
 | 컬럼 | 계약 |
 | --- | --- |
 | `attempt` | 1부터 시작해 시도마다 1씩 늘어난다. 일시적 오류 재시도와 스키마 재요청이 같은 번호 체계를 쓴다. 다음 `generate` 호출은 다시 1부터 시작한다 |
-| `model` | 그 시도에서 실제로 응답한 모델. 응답이 없는 시도는 요청한 모델 |
-| `error` | 성공한 시도는 null, 실패한 시도는 오류 내용 |
+| `model` | 그 시도에서 실제로 응답한 모델. 응답이 없는 시도는 요청한 모델. fallback을 켰으면 서버 안의 시도마다 그 모델이 남는다 |
+| `error` | 성공한 시도는 null, 실패한 시도는 오류 내용. fallback으로 다음 모델로 넘어간 시도는 `fallback: 다음 모델로 전환` |
 | `input_tokens`, `output_tokens`, `cost_usd` | 합계가 아니라 그 시도의 값. 응답이 없는 시도는 0 |
 
 예: 일시적 오류 4번이면 `attempt` 1~4의 네 행이 모두 `error`와 함께 남는다. 스키마 실패 뒤 성공이면 `attempt` 1은 `error`와 사용량, 2는 `error` 없이 사용량이 남는다.
@@ -408,15 +410,7 @@ class LLMClient(Protocol):
 **모델 설정** (`app.ai.registry`)
 
 - `load_model_config(path)`는 `[roles]`의 `역할 = "제공사/모델"`과 `[prices."모델"]`의 `input`, `output`을 읽어 `.roles[역할]`의 `.provider`, `.model`과 `.prices[모델]`을 돌려준다. 가격 항목의 출처, 확인 날짜, 캐시 가격은 기록용이며 비용 계산에 쓰지 않는다.
-- 형식이 틀린 역할, 가격이 없는 역할 모델, 없는 파일은 `LLMConfigError`다.
-
-**미정 (인수 테스트 대상이 아니다)**
-
-- `LLMError`가 아닌 예외로 끝난 호출과 취소된 호출의 `AICallLog` 기록
-- `retry-after` 값의 상한, 5xx의 `retry-after` 처리
-- `max_tokens`가 아닌 이유로 잘린 응답의 처리
-- 가격 값의 타입이 틀린 설정, 필드가 빠진 가격 항목
-- Anthropic 서버 측 fallback의 유지 여부와, 유지할 때 서버 안의 앞선 시도에 남길 `error` 값 (`docs/decisions.md`의 승인 대기 항목)
+- 형식이나 타입이 틀린 역할, 가격이 없는 역할 모델, `input`이나 `output`이 없거나 0 이상의 숫자가 아닌 가격, 없는 파일은 `LLMConfigError`다.
 
 ### 실행 단계
 

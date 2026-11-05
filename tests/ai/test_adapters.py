@@ -205,6 +205,10 @@ def test_anthropic_fallback_sums_attempts_at_each_model_price():
     assert (result.input_tokens, result.output_tokens) == (1200, 600)
     assert result.model == "backup"
     assert result.cost_usd == pytest.approx(0.0028 + 0.0175)
+    assert [(item.model, item.input_tokens) for item in result.attempts] == [
+        ("test-model", 200),
+        ("backup", 1000),
+    ]
 
 
 def test_anthropic_unknown_fallback_price_is_estimated(caplog):

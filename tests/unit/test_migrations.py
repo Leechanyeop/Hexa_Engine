@@ -63,3 +63,39 @@ def test_downgrade_removes_all_tables(alembic_config):
     command.downgrade(alembic_config, "base")
 
     assert set(inspect_database(alembic_config).get_table_names()) == {"alembic_version"}
+
+
+def test_attempt_migration_keeps_existing_rows_and_downgrades(alembic_config):
+    command.upgrade(alembic_config, "314c8f912cf4")
+    engine = create_engine(alembic_config.get_main_option("sqlalchemy.url"))
+    now = "2026-11-05 00:00:00"
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO projects (id, name, goal, status, created_at, updated_at) "
+            "VALUES ('p', 'n', 'g', 'active', ?, ?)",
+            (now, now),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO pipeline_runs (id, project_id, kind, status, rounds, budget_tokens, "
+            "used_tokens, created_at, updated_at) "
+            "VALUES ('r', 'p', 'design', 'running', 0, 1, 0, ?, ?)",
+            (now, now),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO ai_call_logs (id, run_id, step, provider, model, prompt_hash, "
+            "input_tokens, output_tokens, cost_usd, created_at, updated_at) "
+            "VALUES ('a', 'r', 'draft', 'x', 'm', 'h', 1, 1, 0.0, ?, ?)",
+            (now, now),
+        )
+
+    command.upgrade(alembic_config, "head")
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql("SELECT attempt FROM ai_call_logs").scalar_one() == 1
+
+    command.downgrade(alembic_config, "314c8f912cf4")
+    assert "attempt" not in {
+        column["name"] for column in inspect(engine).get_columns("ai_call_logs")
+    }
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql("SELECT count(*) FROM ai_call_logs").scalar_one() == 1
+    engine.dispose()

@@ -7,6 +7,7 @@ import httpx2
 from pydantic import BaseModel
 
 from app.ai.client import (
+    AttemptUsage,
     LLMError,
     LLMRefusalError,
     LLMResult,
@@ -14,12 +15,14 @@ from app.ai.client import (
     LLMTruncatedError,
     Message,
     ModelPrice,
+    parse_retry_after,
     parse_structured,
 )
 
 logger = logging.getLogger(__name__)
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+TRUNCATED_STOP_REASONS = frozenset({"max_tokens", "model_context_window_exceeded"})
 
 
 class AnthropicClient:
@@ -62,35 +65,41 @@ class AnthropicClient:
                 thinking={"type": "adaptive"},
             )
         except anthropic.RateLimitError as exc:
-            raise LLMTransientError(str(exc), retry_after=_retry_after(exc)) from exc
+            raise LLMTransientError(
+                str(exc), retry_after=parse_retry_after(exc.response.headers)
+            ) from exc
         except anthropic.APIStatusError as exc:
             if exc.status_code >= 500:
-                raise LLMTransientError(str(exc)) from exc
+                raise LLMTransientError(
+                    str(exc), retry_after=parse_retry_after(exc.response.headers)
+                ) from exc
             raise LLMError(str(exc)) from exc
         except anthropic.APIConnectionError as exc:
             raise LLMTransientError(str(exc)) from exc
 
-        input_tokens, output_tokens, cost_usd = self._usage(response)
+        attempts = self._attempts(response)
+        input_tokens = sum(attempt.input_tokens for attempt in attempts)
+        output_tokens = sum(attempt.output_tokens for attempt in attempts)
+        cost_usd = sum(attempt.cost_usd for attempt in attempts)
         usage = {
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "cost_usd": cost_usd,
             "model": response.model,
+            "attempts": attempts if len(attempts) > 1 else (),
         }
         if response.stop_reason == "refusal":
             category = response.stop_details.category if response.stop_details else None
             raise LLMRefusalError(f"모델이 요청을 거절했습니다 (분류: {category})", **usage)
-        if response.stop_reason == "max_tokens":
-            raise LLMTruncatedError(f"max_tokens({max_tokens})에 걸려 응답이 잘렸습니다", **usage)
+        if response.stop_reason in TRUNCATED_STOP_REASONS:
+            raise LLMTruncatedError(
+                f"{response.stop_reason} 때문에 응답이 잘렸습니다 (max_tokens={max_tokens})",
+                **usage,
+            )
 
         text = "".join(block.text for block in response.content if block.type == "text")
         return LLMResult(
-            text=text,
-            parsed=parse_structured(text, response_schema, **usage),
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cost_usd=cost_usd,
-            model=response.model,
+            text=text, parsed=parse_structured(text, response_schema, **usage), **usage
         )
 
     async def aclose(self) -> None:
@@ -113,17 +122,14 @@ class AnthropicClient:
             options["betas"] = [FALLBACK_BETA]
         return options
 
-    def _usage(self, response: Any) -> tuple[int, int, float]:
-        # fallback이 동작하면 top-level usage는 마지막 시도만 담으므로 iterations를 합산한다.
-        attempts = response.usage.iterations or [response.usage]
-        input_tokens = output_tokens = 0
-        cost_usd = 0.0
-        for attempt in attempts:
+    def _attempts(self, response: Any) -> tuple[AttemptUsage, ...]:
+        # fallback이 동작하면 top-level usage는 마지막 시도만 담으므로 iterations를 쓴다.
+        attempts = []
+        for attempt in response.usage.iterations or [response.usage]:
             model = getattr(attempt, "model", None) or response.model
-            input_tokens += attempt.input_tokens
-            output_tokens += attempt.output_tokens
-            cost_usd += self._price(model).cost(attempt.input_tokens, attempt.output_tokens)
-        return input_tokens, output_tokens, cost_usd
+            cost = self._price(model).cost(attempt.input_tokens, attempt.output_tokens)
+            attempts.append(AttemptUsage(model, attempt.input_tokens, attempt.output_tokens, cost))
+        return tuple(attempts)
 
     def _price(self, model: str) -> ModelPrice:
         price = self._prices.get(model)
@@ -132,10 +138,3 @@ class AnthropicClient:
             logger.warning("%s의 가격이 설정에 없어 %s 가격으로 추정합니다", model, self.model)
             return self._prices[self.model]
         return price
-
-
-def _retry_after(exc: anthropic.APIStatusError) -> float | None:
-    try:
-        return float(exc.response.headers["retry-after"])
-    except (KeyError, ValueError):
-        return None

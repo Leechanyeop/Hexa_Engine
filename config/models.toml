@@ -7,8 +7,9 @@ reviewer = "openai/gpt-6.1-sol"
 
 [anthropic]
 effort = "high"
-# 안전 분류기가 거절하면 서버가 다른 모델로 다시 실행한다. 끄려면 이 줄을 지운다.
-fallbacks = "default"
+# 서버 측 fallback은 기본으로 끈다 (설계 문서 4장). 아래 줄의 주석을 풀면 안전 분류기가 거절할 때
+# 서버가 다른 모델로 다시 실행하고, 시도마다 실제 모델이 AICallLog에 한 행씩 남는다.
+# fallbacks = "default"
 
 # 100만 토큰당 USD, 표준 처리 기준. 가격이 없는 역할 모델은 시작 시 설정 오류로 처리한다.
 # 비용 계산은 input, output만 쓴다. 캐시 가격, source, checked_at은 기록용이다.
@@ -21,7 +22,7 @@ cache_read = 0.20
 source = "https://platform.claude.com/docs/en/about-claude/pricing"
 checked_at = "2026-11-05"
 
-# fallbacks = "default"가 실행할 수 있는 모델
+# fallbacks를 켜면 실행될 수 있는 모델
 [prices."claude-opus-5"]
 input = 5.00
 output = 25.00
