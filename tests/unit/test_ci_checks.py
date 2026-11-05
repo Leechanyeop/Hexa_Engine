@@ -188,7 +188,7 @@ def test_function_run_at_startup_is_kept_on_stub(app_project, record_dir):
     )
     steps, _overall = run(app_project, record_dir)
     assert steps["L2"].status == "no_power"
-    assert any(kept.startswith("app/core.py:") for kept in steps["L2"].stub_kept)
+    assert steps["L2"].stub_kept == ["app/core.py:2"]
 
 
 def test_test_skipped_on_stub_has_no_power(app_project, record_dir):

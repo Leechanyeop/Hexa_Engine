@@ -28,14 +28,15 @@ STUB_KEEP_DIRS = ("app/models/", "app/schemas/")
 # 앱 시작과 마이그레이션에 쓰이는 함수를 찾는다. 이 함수까지 비우면 모든 테스트가 준비 단계에서
 # 실패해 동작을 검증하지 않는 테스트도 검증력이 있는 것처럼 보인다.
 TRACE_STARTUP = """
-import importlib, json, pkgutil, sys
+import importlib, inspect, json, pkgutil, sys
 from pathlib import Path
 
 root, output = Path(sys.argv[1]).resolve(), sys.argv[2]
 seen = set()
 
 def profile(frame, event, _arg):
-    if event == "call":
+    # CO_OPTIMIZED: 모듈과 클래스 본문을 빼고 함수만 남긴다.
+    if event == "call" and frame.f_code.co_flags & inspect.CO_OPTIMIZED:
         path = Path(frame.f_code.co_filename)
         if path.is_relative_to(root):
             seen.add((path.relative_to(root).as_posix(), frame.f_code.co_firstlineno))
