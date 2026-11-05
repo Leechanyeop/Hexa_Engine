@@ -125,9 +125,13 @@ def complete_task(
     channel: TaskLogChannel,
     actual_min: int | None = None,
     note: str | None = None,
+    verification_result: str | None = None,
 ) -> Task:
     task = get_task(session, task_id)
-    _transition(session, task, TaskStatus.DONE, channel, note=note)
+    # 검증 결과는 TaskLog.note에 함께 남긴다 (설계 문서 2장). 기록만 하고 완료를 막지는 않는다.
+    parts = [note, verification_result and f"검증 결과: {verification_result}"]
+    log_note = "\n".join(part for part in parts if part) or None
+    _transition(session, task, TaskStatus.DONE, channel, note=log_note)
     task.actual_min = actual_min
     _promote_successors(session, task, channel)
     session.flush()
@@ -165,16 +169,22 @@ def skip_task(
     task_id: str,
     channel: TaskLogChannel,
     confirmed_affected_ids: list[str],
+    confirmed_ready_ids: list[str] = (),
     note: str | None = None,
 ) -> Task:
-    """사용자가 확인한 영향 목록이 현재와 같을 때만 건너뛴다.
+    """사용자가 확인한 영향 목록과 새로 열릴 작업 목록이 현재와 같을 때만 건너뛴다.
 
-    미리보기 이후 의존성이 바뀌었다면 확인받지 않은 작업에 영향을 줄 수 있으므로 거부한다.
+    미리보기 이후 의존성이나 다른 선행 작업이 바뀌었다면 확인받지 않은 작업에 영향을 줄 수 있으므로
+    거부한다.
     """
     affected = preview_skip(session, task_id)
     if set(confirmed_affected_ids) != {item.task.id for item in affected}:
         codes = ", ".join(item.task.code for item in affected) or "없음"
         raise SkipConfirmationError(f"영향받는 작업을 다시 확인해 주세요 (현재 목록: {codes})")
+    will_open = [item.task for item in affected if item.will_become_ready]
+    if set(confirmed_ready_ids) != {item.id for item in will_open}:
+        codes = ", ".join(item.code for item in will_open) or "없음"
+        raise SkipConfirmationError(f"새로 열릴 작업을 다시 확인해 주세요 (현재 목록: {codes})")
 
     task = get_task(session, task_id)
     _transition(session, task, TaskStatus.SKIPPED, channel, note=note)
@@ -203,9 +213,12 @@ def add_dependency(
     if already_linked:
         raise ConflictError(f"이미 등록된 선행 작업입니다: {prerequisite.code}")
     prerequisite_finished = prerequisite.status in FINISHED_STATUSES
-    if task.status == TaskStatus.IN_PROGRESS and not prerequisite_finished:
+    if not prerequisite_finished and (
+        task.status == TaskStatus.IN_PROGRESS or task.status in FINISHED_STATUSES
+    ):
+        state = "진행 중인" if task.status == TaskStatus.IN_PROGRESS else "끝난"
         raise InvalidTransitionError(
-            f"{task.code}: 진행 중인 작업에 미완료 선행 작업을 추가할 수 없습니다 "
+            f"{task.code}: {state} 작업에 미완료 선행 작업을 추가할 수 없습니다 "
             f"({prerequisite.code})"
         )
 

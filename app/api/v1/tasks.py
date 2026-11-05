@@ -30,7 +30,12 @@ def complete_task(
     body = body or TaskCompleteIn()
     with session.begin():
         task = task_service.complete_task(
-            session, task_id, TaskLogChannel.API, actual_min=body.actual_min, note=body.note
+            session,
+            task_id,
+            TaskLogChannel.API,
+            actual_min=body.actual_min,
+            note=body.note,
+            verification_result=body.verification_result,
         )
     return ApiResponse(data=TaskOut.model_validate(task))
 
@@ -73,6 +78,7 @@ def skip_task(task_id: str, body: TaskSkipIn, session: WriteSessionDep) -> ApiRe
             task_id,
             TaskLogChannel.API,
             confirmed_affected_ids=body.confirmed_affected_ids,
+            confirmed_ready_ids=body.confirmed_ready_ids,
             note=body.note,
         )
     return ApiResponse(data=TaskOut.model_validate(task))

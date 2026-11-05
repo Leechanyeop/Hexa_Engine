@@ -250,7 +250,12 @@ def test_skipped_prerequisite_counts_as_finished(session, phase):
     task_service.promote_ready_tasks(session, phase.project_id, API)
 
     task_service.skip_task(
-        session, first.id, API, confirmed_affected_ids=[second.id], note="불필요"
+        session,
+        first.id,
+        API,
+        confirmed_affected_ids=[second.id],
+        confirmed_ready_ids=[second.id],
+        note="불필요",
     )
 
     assert first.status == TaskStatus.SKIPPED
@@ -286,9 +291,8 @@ def test_skip_preview_reports_other_unfinished_prerequisite(session, phase):
 
 def test_skip_preview_stops_at_finished_tasks(session, phase):
     a, finished, after = (new_task(session, phase) for _ in range(3))
-    task_service.promote_ready_tasks(session, phase.project_id, API)
-    task_service.complete_task(session, finished.id, API)
     task_service.add_dependency(session, finished.id, a.id, API)
+    task_service.skip_task(session, finished.id, API, confirmed_affected_ids=[])
     task_service.add_dependency(session, after.id, finished.id, API)
 
     assert task_service.preview_skip(session, a.id) == []
@@ -353,3 +357,35 @@ def test_in_progress_task_accepts_finished_prerequisite(session, phase, finished
     task_service.add_dependency(session, b.id, a.id, API)
 
     assert b.status == TaskStatus.IN_PROGRESS
+
+
+def test_complete_records_verification_result_in_task_log(session, phase):
+    task = new_task(session, phase)
+    task_service.promote_ready_tasks(session, phase.project_id, API)
+
+    task_service.complete_task(
+        session, task.id, API, note="메모", verification_result="ros2 --version 통과"
+    )
+
+    assert logs_of(session, task)[-1].note == "메모\n검증 결과: ros2 --version 통과"
+
+
+def test_finished_task_accepts_finished_prerequisite_only(session, phase):
+    done, finished, unfinished = (new_task(session, phase) for _ in range(3))
+    task_service.promote_ready_tasks(session, phase.project_id, API)
+    task_service.complete_task(session, done.id, API)
+    task_service.complete_task(session, finished.id, API)
+
+    task_service.add_dependency(session, done.id, finished.id, API)
+    with pytest.raises(InvalidTransitionError):
+        task_service.add_dependency(session, done.id, unfinished.id, API)
+    assert done.status == TaskStatus.DONE
+
+
+def test_skip_requires_confirming_tasks_that_will_open(session, phase):
+    target, successor = new_task(session, phase), new_task(session, phase)
+    task_service.add_dependency(session, successor.id, target.id, API)
+
+    with pytest.raises(SkipConfirmationError, match=successor.code):
+        task_service.skip_task(session, target.id, API, confirmed_affected_ids=[successor.id])
+    assert target.status != TaskStatus.SKIPPED

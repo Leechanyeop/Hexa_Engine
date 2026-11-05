@@ -173,7 +173,11 @@ def test_skip_requires_confirming_affected_tasks(client, chain):
 
     skipped = client.post(
         f"/api/v1/tasks/{first}/skip",
-        json={"confirmed_affected_ids": [second], "note": "이미 설치됨"},
+        json={
+            "confirmed_affected_ids": [second],
+            "confirmed_ready_ids": [second],
+            "note": "이미 설치됨",
+        },
         headers=HEADERS,
     )
     assert skipped.status_code == 200

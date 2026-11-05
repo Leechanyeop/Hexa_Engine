@@ -310,11 +310,13 @@ REST API는 `/api/v1` 아래에 둔다. Telegram 봇과 이후 웹 대시보드�
 | --- | --- | --- | --- |
 | GET | `/api/v1/health` | 없음 | `{"status": "ok", "env": …}` |
 | POST | `/api/v1/tasks/{id}/start` | 없음 | 작업 |
-| POST | `/api/v1/tasks/{id}/complete` | 없거나 `{"actual_min": 0 이상 정수, "note": 문자열}`, 둘 다 선택 | 작업 |
-| POST | `/api/v1/tasks/{id}/block` | `{"reason": 비어 있지 않은 문자열, "failure_category": 선택}` | 작업 |
+| POST | `/api/v1/tasks/{id}/complete` | 없거나 `{"actual_min": 0 이상 2147483647 이하 정수, "note": 문자열, "verification_result": 문자열}`, 모두 선택 | 작업 |
+| POST | `/api/v1/tasks/{id}/block` | `{"reason": 공백만이 아닌 문자열, "failure_category": 선택}` | 작업 |
 | POST | `/api/v1/tasks/{id}/dependencies` | `{"depends_on_id": 선행 작업 id}` | 뒤 작업 |
 | GET | `/api/v1/tasks/{id}/skip-preview` | 없음 | 영향받는 작업 목록 |
-| POST | `/api/v1/tasks/{id}/skip` | `{"confirmed_affected_ids": [id, …], "note": 선택}` | 작업 |
+| POST | `/api/v1/tasks/{id}/skip` | `{"confirmed_affected_ids": [id, …], "confirmed_ready_ids": [id, …], "note": 선택}`. `confirmed_ready_ids`는 생략하면 빈 목록 | 작업 |
+
+문자열 필드에 짝 없는 서로게이트가 있으면 422다. 처리되지 않은 서버 오류는 500과 `{"data": null, "error": "<메시지>"}`이며 내부 정보를 담지 않는다. `verification_result`는 `TaskLog.note`에 `검증 결과: <값>`으로 함께 남고 완료를 막지 않는다.
 
 작업 응답에는 `id`, `code`, `status`, `actual_min`이 있다. 영향받는 작업 항목에는 `id`, `code`, `title`, `status`, `will_become_ready`가 있다. `failure_category`는 2장 TaskLog의 분류 값이다. 상태 변경마다 `TaskLog` 한 건이 `channel = api`로 남는다.
 
@@ -330,18 +332,10 @@ REST API는 `/api/v1` 아래에 둔다. Telegram 봇과 이후 웹 대시보드�
 **의존성과 건너뛰기**
 
 - 끝난 작업은 `done` 또는 `skipped`다. 선행 작업이 모두 끝나면 `todo` 작업은 `ready`가 된다.
-- 다음 의존성 추가는 409이고 아무것도 저장하지 않는다: 순환(자기 자신 포함), 이미 등록된 쌍, 다른 프로젝트의 작업, 끝나지 않은 선행 작업을 `in_progress` 작업에 추가.
+- 다음 의존성 추가는 409이고 아무것도 저장하지 않는다: 순환(자기 자신 포함), 이미 등록된 쌍, 다른 프로젝트의 작업, 끝나지 않은 선행 작업을 `in_progress`나 끝난 작업에 추가.
 - `ready` 작업에 끝나지 않은 선행 작업을 추가하면 200이고 그 작업은 `todo`로 돌아간다.
 - `skip-preview`는 끝나지 않은 뒤 작업을 전이적으로 돌려주되 이미 끝난 작업 너머로는 가지 않는다. `will_become_ready`는 이 작업을 건너뛰면 그 뒤 작업이 `ready`가 되는지를 뜻한다.
-- `skip`의 `confirmed_affected_ids`가 현재 영향 목록과 집합으로 다르면 409이고 상태를 바꾸지 않는다.
-
-**미정 (인수 테스트 대상이 아니다)**
-
-- 끝난 작업에 끝나지 않은 선행 작업을 추가하는 요청
-- 미리보기 뒤 `will_become_ready`만 바뀐 경우의 `skip`
-- 공백만 있는 `reason`, `actual_min`의 상한, 짝 없는 서로게이트 문자열
-- `complete`의 검증 결과 필드 이름과 형식 (위 Tasks 표에는 있으나 정해지지 않았다)
-- 처리되지 않은 서버 오류(500)의 응답 형식
+- `skip`의 `confirmed_affected_ids`가 현재 영향 목록과, `confirmed_ready_ids`가 현재 `will_become_ready`가 참인 작업 목록과 집합으로 다르면 409이고 상태를 바꾸지 않는다.
 
 ## 4. AI Pipeline
 
