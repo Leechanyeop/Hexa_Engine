@@ -44,3 +44,16 @@ class TaskBlockIn(BaseModel):
 
 class TaskDependencyIn(BaseModel):
     depends_on_id: str
+
+
+class TaskSkipIn(BaseModel):
+    confirmed_affected_ids: list[str]
+    note: str | None = None
+
+
+class SkipAffectedTaskOut(BaseModel):
+    id: str
+    code: str
+    title: str
+    status: TaskStatus
+    will_become_ready: bool

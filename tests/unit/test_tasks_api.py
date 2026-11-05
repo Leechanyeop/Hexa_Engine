@@ -3,7 +3,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from app.config import Settings, get_settings
-from app.db import get_session
+from app.db import get_session, get_write_session
 from app.main import create_app
 from app.models import TaskDependency, TaskLog
 from app.models.enums import TaskLogChannel, TaskStatus, TaskType
@@ -15,21 +15,27 @@ HEADERS = {"X-API-Key": API_KEY}
 
 
 @pytest.fixture
-def client(session_factory):
+def client(session_factory, write_session_factory):
     def override_session():
         with session_factory() as session:
             yield session
 
     app = create_app()
+
+    def override_write_session():
+        with write_session_factory() as session:
+            yield session
+
     app.dependency_overrides[get_session] = override_session
+    app.dependency_overrides[get_write_session] = override_write_session
     app.dependency_overrides[get_settings] = lambda: Settings(_env_file=None, api_key=API_KEY)
     return TestClient(app)
 
 
 @pytest.fixture
-def chain(session_factory):
+def chain(write_session_factory):
     """first → second 순서의 작업 두 개. first는 ready, second는 todo."""
-    with session_factory.begin() as session:
+    with write_session_factory.begin() as session:
         phase = add_phase(session)
         first = task_service.create_task(session, phase, title="설치", type=TaskType.SETUP)
         second = task_service.create_task(session, phase, title="실습", type=TaskType.LEARN)
@@ -146,3 +152,58 @@ def test_server_without_api_key_rejects_requests(client, chain):
 
 def test_health_does_not_require_api_key(client):
     assert client.get("/api/v1/health").status_code == 200
+
+
+def test_skip_requires_confirming_affected_tasks(client, chain):
+    first, second = chain
+
+    preview = client.get(f"/api/v1/tasks/{first}/skip-preview", headers=HEADERS)
+
+    assert preview.status_code == 200
+    assert [
+        (item["id"], item["code"], item["status"], item["will_become_ready"])
+        for item in preview.json()["data"]
+    ] == [(second, "T-0002", "todo", True)]
+
+    unconfirmed = client.post(
+        f"/api/v1/tasks/{first}/skip", json={"confirmed_affected_ids": []}, headers=HEADERS
+    )
+    assert unconfirmed.status_code == 409
+    assert "T-0002" in unconfirmed.json()["error"]
+
+    skipped = client.post(
+        f"/api/v1/tasks/{first}/skip",
+        json={"confirmed_affected_ids": [second], "note": "이미 설치됨"},
+        headers=HEADERS,
+    )
+    assert skipped.status_code == 200
+    assert skipped.json()["data"]["status"] == "skipped"
+    assert client.post(f"/api/v1/tasks/{second}/start", headers=HEADERS).status_code == 200
+
+
+def test_skip_without_confirmation_field_is_rejected(client, chain):
+    first, _ = chain
+
+    response = client.post(f"/api/v1/tasks/{first}/skip", json={}, headers=HEADERS)
+
+    assert response.status_code == 422
+
+
+def test_adding_unfinished_prerequisite_to_in_progress_task_returns_409(
+    client, write_session_factory
+):
+    with write_session_factory.begin() as session:
+        phase = add_phase(session)
+        running = task_service.create_task(session, phase, title="실행", type=TaskType.SETUP)
+        other = task_service.create_task(session, phase, title="기타", type=TaskType.SETUP)
+        task_service.promote_ready_tasks(session, phase.project_id, TaskLogChannel.API)
+    client.post(f"/api/v1/tasks/{running.id}/start", headers=HEADERS)
+
+    response = client.post(
+        f"/api/v1/tasks/{running.id}/dependencies",
+        json={"depends_on_id": other.id},
+        headers=HEADERS,
+    )
+
+    assert response.status_code == 409
+    assert "진행 중" in response.json()["error"]

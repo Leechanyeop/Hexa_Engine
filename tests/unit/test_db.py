@@ -1,5 +1,5 @@
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.db import make_engine, make_session_factory
@@ -54,15 +54,53 @@ def test_id_and_timestamps_are_filled(session):
     assert project.updated_at is not None
 
 
-def test_transactions_take_the_write_lock_up_front(tmp_path):
-    engine = make_engine(f"sqlite:///{tmp_path / 'lock.db'}", busy_timeout_sec=0.05)
-    Base.metadata.create_all(engine)
-    factory = make_session_factory(engine)
+def test_wal_and_busy_timeout_are_applied(tmp_path):
+    engine = make_engine(f"sqlite:///{tmp_path / 'pragma.db'}", busy_timeout_ms=1234)
 
-    with factory() as first, factory() as second:
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql("PRAGMA journal_mode").scalar() == "wal"
+        assert connection.exec_driver_sql("PRAGMA busy_timeout").scalar() == 1234
+
+    engine.dispose()
+
+
+@pytest.fixture
+def factories(tmp_path):
+    engine = make_engine(f"sqlite:///{tmp_path / 'lock.db'}", busy_timeout_ms=50)
+    Base.metadata.create_all(engine)
+    yield make_session_factory(engine), make_session_factory(engine, write=True)
+    engine.dispose()
+
+
+def test_second_write_transaction_is_locked_out(factories):
+    _, write_factory = factories
+
+    with write_factory() as first, write_factory() as second:
         first.execute(text("SELECT 1"))
 
         with pytest.raises(OperationalError, match="locked"):
             second.execute(text("SELECT 1"))
 
-    engine.dispose()
+
+def test_read_transaction_does_not_wait_for_writer_and_sees_last_commit(factories):
+    read_factory, write_factory = factories
+    with write_factory.begin() as setup:
+        setup.add(Project(name="committed", goal="g"))
+
+    with write_factory() as writer, read_factory() as reader:
+        writer.add(Project(name="uncommitted", goal="g"))
+        writer.flush()
+
+        names = reader.scalars(select(Project.name)).all()
+
+    assert names == ["committed"]
+
+
+def test_read_transaction_does_not_block_writer(factories):
+    read_factory, write_factory = factories
+
+    with read_factory() as reader, write_factory() as writer:
+        reader.scalars(select(Project)).all()
+
+        writer.add(Project(name="p", goal="g"))
+        writer.commit()

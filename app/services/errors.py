@@ -16,3 +16,7 @@ class InvalidTransitionError(ConflictError):
 
 class DependencyCycleError(ConflictError):
     pass
+
+
+class SkipConfirmationError(ConflictError):
+    pass

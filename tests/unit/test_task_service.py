@@ -9,6 +9,7 @@ from app.services.errors import (
     DependencyCycleError,
     InvalidTransitionError,
     NotFoundError,
+    SkipConfirmationError,
 )
 from tests.conftest import add_phase
 
@@ -241,3 +242,114 @@ def test_adding_finished_prerequisite_keeps_ready_task_ready(session, phase):
 def test_unknown_task_raises_not_found(session):
     with pytest.raises(NotFoundError):
         task_service.start_task(session, "missing", API)
+
+
+def test_skipped_prerequisite_counts_as_finished(session, phase):
+    first, second = new_task(session, phase), new_task(session, phase)
+    task_service.add_dependency(session, second.id, first.id, API)
+    task_service.promote_ready_tasks(session, phase.project_id, API)
+
+    task_service.skip_task(
+        session, first.id, API, confirmed_affected_ids=[second.id], note="불필요"
+    )
+
+    assert first.status == TaskStatus.SKIPPED
+    assert second.status == TaskStatus.READY
+    assert logs_of(session, first)[-1].note == "불필요"
+    task_service.start_task(session, second.id, API)
+
+
+def test_skip_preview_lists_transitive_successors_without_changing_anything(session, phase):
+    a, b, c = new_task(session, phase), new_task(session, phase), new_task(session, phase)
+    task_service.add_dependency(session, b.id, a.id, API)
+    task_service.add_dependency(session, c.id, b.id, API)
+    task_service.promote_ready_tasks(session, phase.project_id, API)
+
+    affected = task_service.preview_skip(session, a.id)
+
+    assert [(item.task.code, item.will_become_ready) for item in affected] == [
+        ("T-0002", True),
+        ("T-0003", False),
+    ]
+    assert a.status == TaskStatus.READY
+
+
+def test_skip_preview_reports_other_unfinished_prerequisite(session, phase):
+    a, other, successor = (new_task(session, phase) for _ in range(3))
+    task_service.add_dependency(session, successor.id, a.id, API)
+    task_service.add_dependency(session, successor.id, other.id, API)
+
+    affected = task_service.preview_skip(session, a.id)
+
+    assert [(item.task.id, item.will_become_ready) for item in affected] == [(successor.id, False)]
+
+
+def test_skip_preview_stops_at_finished_tasks(session, phase):
+    a, finished, after = (new_task(session, phase) for _ in range(3))
+    task_service.promote_ready_tasks(session, phase.project_id, API)
+    task_service.complete_task(session, finished.id, API)
+    task_service.add_dependency(session, finished.id, a.id, API)
+    task_service.add_dependency(session, after.id, finished.id, API)
+
+    assert task_service.preview_skip(session, a.id) == []
+
+
+def test_skip_is_rejected_when_affected_tasks_changed_after_preview(session, phase):
+    a, b, late = (new_task(session, phase) for _ in range(3))
+    task_service.add_dependency(session, b.id, a.id, API)
+    confirmed = [item.task.id for item in task_service.preview_skip(session, a.id)]
+    task_service.add_dependency(session, late.id, a.id, API)
+
+    with pytest.raises(SkipConfirmationError, match=late.code):
+        task_service.skip_task(session, a.id, API, confirmed_affected_ids=confirmed)
+    assert a.status == TaskStatus.TODO
+
+
+def test_skip_without_successors_needs_empty_confirmation(session, phase):
+    task = new_task(session, phase)
+
+    task_service.skip_task(session, task.id, API, confirmed_affected_ids=[])
+
+    assert task.status == TaskStatus.SKIPPED
+
+
+@pytest.mark.parametrize("finish", [task_service.complete_task, None])
+def test_finished_task_cannot_be_skipped_or_previewed(session, phase, finish):
+    task = new_task(session, phase)
+    task_service.promote_ready_tasks(session, phase.project_id, API)
+    if finish:
+        finish(session, task.id, API)
+    else:
+        task_service.skip_task(session, task.id, API, confirmed_affected_ids=[])
+
+    with pytest.raises(InvalidTransitionError):
+        task_service.preview_skip(session, task.id)
+    with pytest.raises(InvalidTransitionError):
+        task_service.skip_task(session, task.id, API, confirmed_affected_ids=[])
+
+
+def test_in_progress_task_rejects_unfinished_prerequisite(session, phase):
+    a, b = new_task(session, phase), new_task(session, phase)
+    task_service.promote_ready_tasks(session, phase.project_id, API)
+    task_service.start_task(session, b.id, API)
+
+    with pytest.raises(InvalidTransitionError, match=a.code):
+        task_service.add_dependency(session, b.id, a.id, API)
+
+    assert session.scalars(select(TaskDependency)).all() == []
+    assert b.status == TaskStatus.IN_PROGRESS
+
+
+@pytest.mark.parametrize("finished_how", ["done", "skipped"])
+def test_in_progress_task_accepts_finished_prerequisite(session, phase, finished_how):
+    a, b = new_task(session, phase), new_task(session, phase)
+    task_service.promote_ready_tasks(session, phase.project_id, API)
+    task_service.start_task(session, b.id, API)
+    if finished_how == "done":
+        task_service.complete_task(session, a.id, API)
+    else:
+        task_service.skip_task(session, a.id, API, confirmed_affected_ids=[])
+
+    task_service.add_dependency(session, b.id, a.id, API)
+
+    assert b.status == TaskStatus.IN_PROGRESS

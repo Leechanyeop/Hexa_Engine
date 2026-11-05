@@ -4,6 +4,7 @@
 한 트랜잭션으로 만드는 흐름(Roadmap Engine)에서 그대로 재사용하기 위해서다.
 """
 
+from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
@@ -23,20 +24,36 @@ from app.services.errors import (
     DependencyCycleError,
     InvalidTransitionError,
     NotFoundError,
+    SkipConfirmationError,
 )
 
+# 뒤 작업 입장에서 선행 조건이 충족된 상태. skipped도 포함한다 (docs/decisions.md).
+FINISHED_STATUSES = frozenset({TaskStatus.DONE, TaskStatus.SKIPPED})
+
 ALLOWED_TRANSITIONS: dict[TaskStatus, frozenset[TaskStatus]] = {
-    TaskStatus.TODO: frozenset({TaskStatus.READY, TaskStatus.BLOCKED}),
+    TaskStatus.TODO: frozenset({TaskStatus.READY, TaskStatus.BLOCKED, TaskStatus.SKIPPED}),
     # ready → done: Telegram의 [완료] 버튼은 [시작]을 누르지 않아도 쓸 수 있다 (설계 문서 8장).
     # ready → todo: 아직 끝나지 않은 선행 작업이 새로 추가된 경우.
     TaskStatus.READY: frozenset(
-        {TaskStatus.TODO, TaskStatus.IN_PROGRESS, TaskStatus.BLOCKED, TaskStatus.DONE}
+        {
+            TaskStatus.TODO,
+            TaskStatus.IN_PROGRESS,
+            TaskStatus.BLOCKED,
+            TaskStatus.DONE,
+            TaskStatus.SKIPPED,
+        }
     ),
-    TaskStatus.IN_PROGRESS: frozenset({TaskStatus.BLOCKED, TaskStatus.DONE}),
-    TaskStatus.BLOCKED: frozenset({TaskStatus.IN_PROGRESS}),
+    TaskStatus.IN_PROGRESS: frozenset({TaskStatus.BLOCKED, TaskStatus.DONE, TaskStatus.SKIPPED}),
+    TaskStatus.BLOCKED: frozenset({TaskStatus.IN_PROGRESS, TaskStatus.SKIPPED}),
     TaskStatus.DONE: frozenset(),
     TaskStatus.SKIPPED: frozenset(),
 }
+
+
+@dataclass(frozen=True)
+class AffectedTask:
+    task: Task
+    will_become_ready: bool
 
 
 def get_task(session: Session, task_id: str) -> Task:
@@ -112,14 +129,7 @@ def complete_task(
     task = get_task(session, task_id)
     _transition(session, task, TaskStatus.DONE, channel, note=note)
     task.actual_min = actual_min
-
-    successors = session.scalars(
-        select(Task)
-        .join(TaskDependency, TaskDependency.task_id == Task.id)
-        .where(TaskDependency.depends_on_id == task.id, Task.status == TaskStatus.TODO)
-    ).all()
-    for successor in successors:
-        _promote_if_ready(session, successor, channel)
+    _promote_successors(session, task, channel)
     session.flush()
     return task
 
@@ -143,6 +153,35 @@ def block_task(
     return task
 
 
+def preview_skip(session: Session, task_id: str) -> list[AffectedTask]:
+    """건너뛰면 영향받는 뒤 작업 목록. 호출해도 아무것도 바꾸지 않는다."""
+    task = get_task(session, task_id)
+    _check_transition(task, TaskStatus.SKIPPED)
+    return _affected_successors(session, task)
+
+
+def skip_task(
+    session: Session,
+    task_id: str,
+    channel: TaskLogChannel,
+    confirmed_affected_ids: list[str],
+    note: str | None = None,
+) -> Task:
+    """사용자가 확인한 영향 목록이 현재와 같을 때만 건너뛴다.
+
+    미리보기 이후 의존성이 바뀌었다면 확인받지 않은 작업에 영향을 줄 수 있으므로 거부한다.
+    """
+    affected = preview_skip(session, task_id)
+    if set(confirmed_affected_ids) != {item.task.id for item in affected}:
+        codes = ", ".join(item.task.code for item in affected) or "없음"
+        raise SkipConfirmationError(f"영향받는 작업을 다시 확인해 주세요 (현재 목록: {codes})")
+
+    task = get_task(session, task_id)
+    _transition(session, task, TaskStatus.SKIPPED, channel, note=note)
+    _promote_successors(session, task, channel)
+    return task
+
+
 def add_dependency(
     session: Session, task_id: str, depends_on_id: str, channel: TaskLogChannel
 ) -> Task:
@@ -163,11 +202,17 @@ def add_dependency(
     )
     if already_linked:
         raise ConflictError(f"이미 등록된 선행 작업입니다: {prerequisite.code}")
+    prerequisite_finished = prerequisite.status in FINISHED_STATUSES
+    if task.status == TaskStatus.IN_PROGRESS and not prerequisite_finished:
+        raise InvalidTransitionError(
+            f"{task.code}: 진행 중인 작업에 미완료 선행 작업을 추가할 수 없습니다 "
+            f"({prerequisite.code})"
+        )
 
     session.add(TaskDependency(task_id=task.id, depends_on_id=prerequisite.id))
     session.flush()
 
-    if task.status == TaskStatus.READY and prerequisite.status != TaskStatus.DONE:
+    if task.status == TaskStatus.READY and not prerequisite_finished:
         _transition(
             session,
             task,
@@ -180,6 +225,13 @@ def add_dependency(
     return task
 
 
+def _check_transition(task: Task, to_status: TaskStatus) -> None:
+    if to_status not in ALLOWED_TRANSITIONS[task.status]:
+        raise InvalidTransitionError(
+            f"{task.code}: {task.status.value} 상태에서 {to_status.value}(으)로 바꿀 수 없습니다"
+        )
+
+
 def _transition(
     session: Session,
     task: Task,
@@ -189,11 +241,8 @@ def _transition(
     failure_category: FailureCategory | None = None,
     failure_detail: str | None = None,
 ) -> None:
+    _check_transition(task, to_status)
     from_status = task.status
-    if to_status not in ALLOWED_TRANSITIONS[from_status]:
-        raise InvalidTransitionError(
-            f"{task.code}: {from_status.value} 상태에서 {to_status.value}(으)로 바꿀 수 없습니다"
-        )
     task.status = to_status
     session.add(
         TaskLog(
@@ -216,25 +265,72 @@ def _promote_if_ready(session: Session, task: Task, channel: TaskLogChannel) -> 
     return True
 
 
+def _promote_successors(session: Session, task: Task, channel: TaskLogChannel) -> None:
+    successors = session.scalars(
+        select(Task)
+        .join(TaskDependency, TaskDependency.task_id == Task.id)
+        .where(TaskDependency.depends_on_id == task.id, Task.status == TaskStatus.TODO)
+    ).all()
+    for successor in successors:
+        _promote_if_ready(session, successor, channel)
+
+
 def _unfinished_prerequisites(session: Session, task: Task) -> list[Task]:
     return list(
         session.scalars(
             select(Task)
             .join(TaskDependency, TaskDependency.depends_on_id == Task.id)
-            .where(TaskDependency.task_id == task.id, Task.status != TaskStatus.DONE)
+            .where(TaskDependency.task_id == task.id, Task.status.not_in(FINISHED_STATUSES))
         )
     )
+
+
+def _project_edges(session: Session, project_id: str) -> list[tuple[str, str]]:
+    rows = session.execute(
+        select(TaskDependency.task_id, TaskDependency.depends_on_id)
+        .join(Task, Task.id == TaskDependency.task_id)
+        .where(Task.project_id == project_id)
+    )
+    return [(successor_id, depends_on_id) for successor_id, depends_on_id in rows]
+
+
+def _affected_successors(session: Session, task: Task) -> list[AffectedTask]:
+    """끝나지 않은 뒤 작업을 전이적으로 찾는다. 이미 끝난 작업 너머는 영향이 없어 멈춘다."""
+    tasks = {
+        item.id: item
+        for item in session.scalars(select(Task).where(Task.project_id == task.project_id))
+    }
+    successors: dict[str, list[str]] = {}
+    prerequisites: dict[str, list[str]] = {}
+    for successor_id, depends_on_id in _project_edges(session, task.project_id):
+        successors.setdefault(depends_on_id, []).append(successor_id)
+        prerequisites.setdefault(successor_id, []).append(depends_on_id)
+
+    affected: set[str] = set()
+    stack = [task.id]
+    while stack:
+        for successor_id in successors.get(stack.pop(), []):
+            is_unfinished = tasks[successor_id].status not in FINISHED_STATUSES
+            if is_unfinished and successor_id not in affected:
+                affected.add(successor_id)
+                stack.append(successor_id)
+
+    def will_become_ready(item: Task) -> bool:
+        return item.status == TaskStatus.TODO and all(
+            prerequisite_id == task.id or tasks[prerequisite_id].status in FINISHED_STATUSES
+            for prerequisite_id in prerequisites[item.id]
+        )
+
+    return [
+        AffectedTask(tasks[task_id], will_become_ready(tasks[task_id]))
+        for task_id in sorted(affected, key=lambda task_id: tasks[task_id].code)
+    ]
 
 
 def _creates_cycle(session: Session, task: Task, prerequisite: Task) -> bool:
     """prerequisite에서 선행 관계를 따라가 task에 닿으면 새 간선이 순환을 만든다."""
     edges: dict[str, list[str]] = {}
-    rows = session.execute(
-        select(TaskDependency.task_id, TaskDependency.depends_on_id)
-        .join(Task, Task.id == TaskDependency.task_id)
-        .where(Task.project_id == task.project_id)
-    )
-    for successor_id, depends_on_id in rows:
+    for successor_id, depends_on_id in _project_edges(session, task.project_id):
         edges.setdefault(successor_id, []).append(depends_on_id)
 
     stack = [prerequisite.id]

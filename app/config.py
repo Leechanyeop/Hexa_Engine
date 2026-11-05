@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     telegram_bot_token: SecretStr | None = None
     telegram_allowed_chat_id: int | None = None
     database_url: str = "sqlite:///data/aos.db"
+    sqlite_busy_timeout_ms: int = 5000
     vault_path: Path = Path("vault-test")
 
 

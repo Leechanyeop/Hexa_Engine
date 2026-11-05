@@ -14,8 +14,13 @@ def session_factory(tmp_path):
 
 
 @pytest.fixture
-def session(session_factory):
-    with session_factory() as session:
+def write_session_factory(session_factory):
+    return make_session_factory(session_factory.kw["bind"], write=True)
+
+
+@pytest.fixture
+def session(write_session_factory):
+    with write_session_factory() as session:
         yield session
 
 
