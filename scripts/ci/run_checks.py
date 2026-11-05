@@ -4,6 +4,7 @@
 """
 
 import ast
+import ctypes
 import io
 import json
 import os
@@ -21,6 +22,38 @@ STEP_TIMEOUT_SEC = 900
 ZERO_SHA = "0" * 40
 # 비밀값이 테스트로 넘어가지 않도록 허용한 변수만 전달한다.
 ENV_ALLOWLIST = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
+# 복사하지 않는 폴더. 특히 push된 .venv는 어떤 단계에서도 쓰지 않는다.
+COPY_IGNORE = (".venv", ".git", "__pycache__", ".pytest_cache", ".ruff_cache")
+
+# push된 코드는 Landlock 안에서 실행한다. 같은 계정이어도 저장소와 기록, 홈 폴더에 접근할 수 없다.
+SYS_LANDLOCK_CREATE_RULESET = 444
+SYS_LANDLOCK_ADD_RULE = 445
+SYS_LANDLOCK_RESTRICT_SELF = 446
+LANDLOCK_CREATE_RULESET_VERSION = 1
+LANDLOCK_RULE_PATH_BENEATH = 1
+PR_SET_NO_NEW_PRIVS = 38
+FS_EXECUTE, FS_WRITE_FILE, FS_READ_FILE, FS_READ_DIR = 1 << 0, 1 << 1, 1 << 2, 1 << 3
+FS_TRUNCATE = 1 << 14
+FS_READ = FS_EXECUTE | FS_READ_FILE | FS_READ_DIR
+FS_WRITE_V1 = (1 << 13) - 1  # 쓰기, 삭제, 생성 권한 전부(ABI 1)
+FS_REFER = 1 << 13  # ABI 2부터
+FS_FILE_ONLY = FS_EXECUTE | FS_WRITE_FILE | FS_READ_FILE | FS_TRUNCATE
+SANDBOX_READ_ROOTS = (
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/etc",
+    "/proc",
+    "/sys",
+    "/run/systemd/resolve",
+)
+SANDBOX_WRITE_ROOTS = ("/dev",)
+
+UV_PYTHON_DIR = Path.home() / ".local" / "share" / "uv" / "python"
+UV_CACHE_DIR = Path.home() / ".cache" / "uv"
 
 STUB_BODY = 'raise NotImplementedError("ci stub")'
 # 선언은 비우지 않는다. 컬럼이나 스키마 모양만 보는 테스트를 검증력 없음으로 드러내기 위해서다.
@@ -69,6 +102,8 @@ class StepResult:
     log: str | None = None
     no_power: list[str] = field(default_factory=list)
     stub_kept: list[str] = field(default_factory=list)
+    # 파일에 선언되어 있는데 실행 결과에 없는 테스트
+    missing: list[str] = field(default_factory=list)
 
 
 def clean_env() -> dict[str, str]:
@@ -85,7 +120,7 @@ def has_acceptance_tests(root: Path) -> bool:
 
 def junit_outcomes(path: Path) -> dict[str, str]:
     outcomes: dict[str, str] = {}
-    if not path.exists():
+    if path.is_symlink() or not path.exists():
         return outcomes
     for case in ET.parse(path).getroot().iter("testcase"):
         skipped = case.find("skipped")
@@ -108,7 +143,97 @@ def junit_counts(path: Path) -> dict[str, int]:
     return counts
 
 
-def _run(command: list[str], cwd: Path, log: Path, extra_env: dict[str, str] | None = None) -> int:
+def declared_tests(root: Path, directory: str, ignore: tuple[str, ...] = ()) -> set[str]:
+    """파일을 직접 읽어 선언된 테스트를 찾는다. 수집을 건드려 테스트를 숨겨도 드러난다."""
+    declared: set[str] = set()
+    base = root / directory
+    if not base.is_dir():
+        return declared
+    for path in base.rglob("*.py"):
+        relative = path.relative_to(root).as_posix()
+        if path.is_symlink() or relative.startswith(ignore):
+            continue
+        if not (path.name.startswith("test_") or path.name.endswith("_test.py")):
+            continue
+        try:
+            tree = ast.parse(path.read_text())
+        except (SyntaxError, UnicodeDecodeError, ValueError):
+            continue  # 수집 오류로 실패 처리된다.
+        module = relative.removesuffix(".py").replace("/", ".")
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                if node.name.startswith("test"):
+                    declared.add(f"{module}::{node.name}")
+            elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+                declared.update(
+                    f"{module}.{node.name}::{item.name}"
+                    for item in node.body
+                    if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef)
+                    and item.name.startswith("test")
+                )
+    return declared
+
+
+def _landlock_abi() -> int:
+    libc = ctypes.CDLL(None, use_errno=True)
+    version = libc.syscall(SYS_LANDLOCK_CREATE_RULESET, None, 0, LANDLOCK_CREATE_RULESET_VERSION)
+    return max(version, 0)
+
+
+class _PathRule(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int32)]
+
+
+def _enter_sandbox(abi: int, read: list[str], write: list[str]) -> None:
+    """현재 프로세스와 자식의 파일 접근을 제한한다. 실패하면 예외로 실행 자체가 멈춘다."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    full_write = FS_WRITE_V1 | (FS_REFER if abi >= 2 else 0) | (FS_TRUNCATE if abi >= 3 else 0)
+    handled = ctypes.c_uint64(full_write | FS_READ)
+    ruleset = libc.syscall(SYS_LANDLOCK_CREATE_RULESET, ctypes.byref(handled), 8, 0)
+    if ruleset < 0:
+        raise OSError(ctypes.get_errno(), "landlock_create_ruleset")
+    for paths, access in ((read, FS_READ), (write, full_write | FS_READ)):
+        for path in paths:
+            try:
+                fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+            except OSError:
+                continue  # 없는 경로는 허용할 것도 없다.
+            allowed = access if os.path.isdir(path) else access & FS_FILE_ONLY
+            rule = _PathRule(allowed, fd)
+            if (
+                libc.syscall(
+                    SYS_LANDLOCK_ADD_RULE,
+                    ruleset,
+                    LANDLOCK_RULE_PATH_BENEATH,
+                    ctypes.byref(rule),
+                    0,
+                )
+                != 0
+            ):
+                raise OSError(ctypes.get_errno(), f"landlock_add_rule: {path}")
+            os.close(fd)
+    if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl")
+    if libc.syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset, 0) != 0:
+        raise OSError(ctypes.get_errno(), "landlock_restrict_self")
+    os.close(ruleset)
+
+
+def _run(
+    command: list[str],
+    cwd: Path,
+    log: Path,
+    *,
+    read: tuple[Path, ...] = (),
+    write: tuple[Path, ...] = (),
+    extra_env: dict[str, str] | None = None,
+) -> int:
+    abi = _landlock_abi()
+    if abi < 1:
+        raise RuntimeError("Landlock을 쓸 수 없어 push된 코드를 실행하지 않았습니다")
+    read_paths = [*SANDBOX_READ_ROOTS, *(str(path) for path in read)]
+    write_paths = [*SANDBOX_WRITE_ROOTS, *(str(path) for path in write)]
     with log.open("w") as output:
         try:
             completed = subprocess.run(
@@ -119,6 +244,7 @@ def _run(command: list[str], cwd: Path, log: Path, extra_env: dict[str, str] | N
                 stdout=output,
                 stderr=subprocess.STDOUT,
                 timeout=STEP_TIMEOUT_SEC,
+                preexec_fn=lambda: _enter_sandbox(abi, read_paths, write_paths),
             )
         except subprocess.TimeoutExpired:
             output.write(f"\n시간 초과: {STEP_TIMEOUT_SEC}초\n")
@@ -126,20 +252,122 @@ def _run(command: list[str], cwd: Path, log: Path, extra_env: dict[str, str] | N
     return completed.returncode
 
 
+def _interpreter_roots(python: str) -> tuple[Path, ...]:
+    """가상 환경과 그 기반 인터프리터."""
+    path = Path(python)
+    return (path.parent.parent, path.resolve().parent.parent, UV_PYTHON_DIR)
+
+
+def _run_pushed(
+    command: list[str],
+    python: str,
+    cwd: Path,
+    scratch: Path,
+    log: Path,
+    extra_env: dict[str, str] | None = None,
+) -> int:
+    """push된 코드를 실행한다. cwd와 scratch에만 쓸 수 있고 HOME도 scratch다."""
+    return _run(
+        command,
+        cwd,
+        log,
+        read=_interpreter_roots(python),
+        write=(cwd, scratch),
+        extra_env={
+            "HOME": str(scratch),
+            "TMPDIR": str(scratch),
+            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            **(extra_env or {}),
+        },
+    )
+
+
+def _copy_tree(source: Path, destination: Path) -> None:
+    shutil.copytree(source, destination, symlinks=True, ignore=shutil.ignore_patterns(*COPY_IGNORE))
+
+
+def _pytest_command(
+    python: str, cwd: Path, scratch: Path, targets: list[str], confcut: str, junit: Path
+) -> list[str]:
+    """push된 pytest 설정(addopts 등)과 confcut 위의 conftest를 쓰지 않는다."""
+    ini = scratch / "pytest.ini"
+    ini.write_text(f"[pytest]\npythonpath = {cwd}\n")
+    return [
+        python,
+        "-P",
+        "-m",
+        "pytest",
+        *targets,
+        "-q",
+        "-c",
+        str(ini),
+        f"--rootdir={cwd}",
+        f"--confcutdir={cwd / confcut}",
+        f"--junitxml={junit}",
+    ]
+
+
+def _save_junit(junit: Path, destination: Path) -> None:
+    if junit.is_file() and not junit.is_symlink():
+        shutil.copyfile(junit, destination)
+
+
 def _run_pytest(
-    level: str, name: str, targets: list[str], python: str, workdir: Path, record_dir: Path
+    level: str,
+    name: str,
+    targets: list[str],
+    declared: set[str],
+    confcut: str,
+    python: str,
+    workdir: Path,
+    record_dir: Path,
 ) -> StepResult:
     junit = record_dir / f"{name}.xml"
-    command = [python, "-m", "pytest", *targets, "-q", f"--junitxml={junit}"]
+    with tempfile.TemporaryDirectory(prefix="aos-ci-step-") as tmp:
+        # 앞 단계의 테스트가 파일을 바꿨어도 영향받지 않도록 단계마다 새로 복사한다.
+        cwd, scratch = Path(tmp) / "src", Path(tmp) / "scratch"
+        _copy_tree(workdir, cwd)
+        scratch.mkdir()
+        step_junit = scratch / "junit.xml"
+        command = _pytest_command(python, cwd, scratch, targets, confcut, step_junit)
+        exit_code = _run_pushed(command, python, cwd, scratch, record_dir / f"{name}.log")
+        _save_junit(step_junit, junit)
+    counts = junit_counts(junit)
+    outcomes = {test.split("[", 1)[0] for test in junit_outcomes(junit)}
+    missing = sorted(declared - outcomes)
     # 수집된 테스트가 0개인 경우(종료 코드 5)도 실패다. 비어 있는 인수 테스트는 호출 전에 걸러진다.
-    exit_code = _run(command, workdir, record_dir / f"{name}.log")
+    # 종료 코드는 push된 코드가 바꿀 수 있으므로 결과 파일과 대조한다. 통과가 한 건도 없으면
+    # 실제로 검증한 것이 없으므로 통과가 아니다.
+    passed = exit_code == 0 and counts["failed"] == 0 and counts["passed"] > 0 and not missing
     return StepResult(
         level=level,
         name=name,
-        status="pass" if exit_code == 0 else "fail",
+        status="pass" if passed else "fail",
         exit_code=exit_code,
         log=f"{name}.log",
-        **junit_counts(junit),
+        missing=missing,
+        **counts,
+    )
+
+
+def _run_ruff(python: str, workdir: Path, record_dir: Path) -> StepResult:
+    with tempfile.TemporaryDirectory(prefix="aos-ci-step-") as tmp:
+        cwd, scratch = Path(tmp) / "src", Path(tmp) / "scratch"
+        _copy_tree(workdir, cwd)
+        scratch.mkdir()
+        exit_code = _run_pushed(
+            [python, "-P", "-m", "ruff", "check", "."],
+            python,
+            cwd,
+            scratch,
+            record_dir / "ruff.log",
+        )
+    return StepResult(
+        level="L0",
+        name="ruff",
+        status="pass" if exit_code == 0 else "fail",
+        exit_code=exit_code,
+        log="ruff.log",
     )
 
 
@@ -163,29 +391,26 @@ def stub_functions(root: Path, directory: str, keep: set[tuple[str, int]]) -> No
     """함수 본문을 예외로 바꾼다. 모듈과 클래스 구조, 시그니처는 그대로 둔다."""
     for path in sorted((root / directory).rglob("*.py")):
         relative = path.relative_to(root).as_posix()
-        if relative.startswith(STUB_KEEP_DIRS):
+        # 러너는 격리 밖에서 실행되므로 심볼릭 링크를 따라 쓰면 저장소 밖 파일을 바꾸게 된다.
+        if relative.startswith(STUB_KEEP_DIRS) or path.is_symlink():
             continue
         tree = _Stubber(relative, keep).visit(ast.parse(path.read_text()))
         path.write_text(ast.unparse(tree))
 
 
-def _surviving_tests(root: Path, name: str, python: str, record_dir: Path) -> set[str]:
+def _surviving_tests(
+    root: Path, name: str, python: str, record_dir: Path, scratch: Path
+) -> set[str]:
     """스텁에서 실패하지 않은 테스트. 건너뜀과 xfail도 스텁을 잡아내지 못한 것으로 본다."""
     junit = record_dir / f"{name}.xml"
-    exit_code = _run(
-        [
-            python,
-            "-m",
-            "pytest",
-            "tests/acceptance",
-            "-q",
-            "--continue-on-collection-errors",
-            f"--junitxml={junit}",
-        ],
-        root,
-        record_dir / f"{name}.log",
+    step_junit = scratch / f"{name}.xml"
+    command = _pytest_command(
+        python, root, scratch, ["tests/acceptance"], "tests/acceptance", step_junit
     )
-    if exit_code not in (0, 1):
+    command.append("--continue-on-collection-errors")
+    exit_code = _run_pushed(command, python, root, scratch, record_dir / f"{name}.log")
+    _save_junit(step_junit, junit)
+    if exit_code not in (0, 1) or not junit.exists():
         raise RuntimeError(f"스텁 검사 실패: {name} 종료 코드 {exit_code}")
     return {test for test, outcome in junit_outcomes(junit).items() if outcome != "failed"}
 
@@ -198,19 +423,22 @@ def run_stub_check(
     앱 스텁은 동작만 비우고 시작과 마이그레이션은 유지해 API 테스트를 가려내고,
     마이그레이션 스텁은 앱을 유지한 채 스키마 생성만 비워 스키마 테스트를 가려낸다.
     """
-    ignore = shutil.ignore_patterns(".venv", ".git", "__pycache__", ".pytest_cache", ".ruff_cache")
     with tempfile.TemporaryDirectory(prefix="aos-ci-stub-") as tmp:
         app_stub = Path(tmp) / "app_stub"
-        shutil.copytree(workdir, app_stub, ignore=ignore)
+        _copy_tree(workdir, app_stub)
         migration_stub = Path(tmp) / "migration_stub"
-        shutil.copytree(workdir, migration_stub, ignore=ignore)
+        _copy_tree(workdir, migration_stub)
+        scratch = Path(tmp) / "scratch"
+        scratch.mkdir()
 
-        trace = Path(tmp) / "startup.json"
-        exit_code = _run(
-            [python, "-c", TRACE_STARTUP, str(app_stub), str(trace)],
+        trace = scratch / "startup.json"
+        exit_code = _run_pushed(
+            [python, "-P", "-c", TRACE_STARTUP, str(app_stub), str(trace)],
+            python,
             app_stub,
+            scratch,
             record_dir / "stub_trace.log",
-            {"DATABASE_URL": f"sqlite:///{tmp}/trace.db"},
+            {"DATABASE_URL": f"sqlite:///{scratch}/trace.db"},
         )
         if exit_code != 0:
             raise RuntimeError(f"스텁 검사 실패: 시작 함수 추적 종료 코드 {exit_code}")
@@ -218,29 +446,24 @@ def run_stub_check(
 
         if (app_stub / "app").is_dir():
             stub_functions(app_stub, "app", keep)
-        survived = _surviving_tests(app_stub, "stub_app", python, record_dir)
+        survived = _surviving_tests(app_stub, "stub_app", python, record_dir, scratch)
         if (migration_stub / "migrations" / "versions").is_dir():
             stub_functions(migration_stub, "migrations/versions", set())
-        survived &= _surviving_tests(migration_stub, "stub_migrations", python, record_dir)
+        survived &= _surviving_tests(migration_stub, "stub_migrations", python, record_dir, scratch)
 
     kept = sorted(f"{path}:{line}" for path, line in keep if path.startswith("app/"))
     return sorted(passed & survived), kept
 
 
 def run_checks(workdir: Path, record_dir: Path, python: str) -> list[StepResult]:
-    ruff_exit = _run([python, "-m", "ruff", "check", "."], workdir, record_dir / "ruff.log")
     steps = [
-        StepResult(
-            level="L0",
-            name="ruff",
-            status="pass" if ruff_exit == 0 else "fail",
-            exit_code=ruff_exit,
-            log="ruff.log",
-        ),
+        _run_ruff(python, workdir, record_dir),
         _run_pytest(
             "L1",
             "unit",
             ["tests", "--ignore=tests/acceptance", "--ignore=tests/review"],
+            declared_tests(workdir, "tests", ("tests/acceptance/", "tests/review/")),
+            "tests",
             python,
             workdir,
             record_dir,
@@ -248,7 +471,14 @@ def run_checks(workdir: Path, record_dir: Path, python: str) -> list[StepResult]
     ]
     if has_acceptance_tests(workdir):
         acceptance = _run_pytest(
-            "L2", "acceptance", ["tests/acceptance"], python, workdir, record_dir
+            "L2",
+            "acceptance",
+            ["tests/acceptance"],
+            declared_tests(workdir, "tests/acceptance"),
+            "tests/acceptance",
+            python,
+            workdir,
+            record_dir,
         )
         if acceptance.passed:
             outcomes = junit_outcomes(record_dir / "acceptance.xml")
@@ -269,6 +499,9 @@ def overall_status(steps: list[StepResult]) -> str:
 
 
 def export_commit(repo: Path, sha: str, destination: Path) -> None:
+    # info/attributes가 커밋 안의 .gitattributes보다 우선한다. 파일이 빠지거나 바뀌지 않게 한다.
+    (repo / "info").mkdir(exist_ok=True)
+    (repo / "info" / "attributes").write_text("* -export-ignore -export-subst\n")
     archive = subprocess.run(
         ["git", "--git-dir", str(repo), "archive", "--format=tar", sha],
         env=clean_env(),
@@ -280,10 +513,21 @@ def export_commit(repo: Path, sha: str, destination: Path) -> None:
 
 
 def prepare_env(workdir: Path, record_dir: Path) -> str:
-    exit_code = _run(["uv", "sync", "--frozen"], workdir, record_dir / "sync.log")
+    # venv는 커밋 밖 새 경로에 만든다. push된 .venv나 공유 인터프리터에 설치되지 않는다.
+    venv = workdir.parent / "venv"
+    venv.mkdir()
+    uv = shutil.which("uv")
+    exit_code = _run(
+        ["uv", "sync", "--frozen", "--no-config", "--python", "3.12"],
+        workdir,
+        record_dir / "sync.log",
+        read=(workdir, *([Path(uv).resolve()] if uv else []), UV_PYTHON_DIR),
+        write=(venv, UV_CACHE_DIR),
+        extra_env={"UV_PROJECT_ENVIRONMENT": str(venv), "UV_PYTHON_DOWNLOADS": "never"},
+    )
     if exit_code != 0:
         raise RuntimeError(f"uv sync 실패 (종료 코드 {exit_code})")
-    return str(workdir / ".venv" / "bin" / "python")
+    return str(venv / "bin" / "python")
 
 
 def process_push(repo: Path, ref: str, sha: str) -> dict:
@@ -302,7 +546,8 @@ def process_push(repo: Path, ref: str, sha: str) -> dict:
     # 준비 단계가 실패해도 push 기록은 남겨야 한다.
     try:
         with tempfile.TemporaryDirectory(prefix="aos-ci-") as tmp:
-            workdir = Path(tmp)
+            workdir = Path(tmp) / "src"
+            workdir.mkdir()
             export_commit(repo, sha, workdir)
             steps = run_checks(workdir, record_dir, prepare_env(workdir, record_dir))
         summary["steps"] = [asdict(step) for step in steps]
@@ -355,6 +600,9 @@ def format_summary(summary: dict) -> str:
             count = len(step["no_power"])
             lines.append(f"     검증력 없음 {count}개 (스텁에서도 통과, L2 통과로 인정 안 함)")
             lines.extend(f"       {test}" for test in step["no_power"][:10])
+        if step.get("missing"):
+            lines.append(f"     선언됐지만 실행되지 않음 {len(step['missing'])}개")
+            lines.extend(f"       {test}" for test in step["missing"][:10])
     lines.append(f"  기록: {summary['record_dir']}")
     return "\n".join(lines)
 

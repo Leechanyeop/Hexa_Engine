@@ -295,6 +295,247 @@ def test_setup_failure_is_recorded_as_error(pushed):
     assert "ERROR" in ci.format_summary(summary)
 
 
+def commit_all(root: Path) -> str:
+    git("add", "-Af", ".", cwd=root)
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "c", cwd=root)
+    return git("rev-parse", "HEAD", cwd=root)
+
+
+def bare_with(source: Path, tmp_path: Path, monkeypatch) -> Path:
+    repo = tmp_path / "server.git"
+    git("clone", "--bare", str(source), str(repo), cwd=tmp_path)
+    monkeypatch.setattr(ci, "prepare_env", lambda workdir, record: sys.executable)
+    return repo
+
+
+@pytest.mark.parametrize(
+    ("attributes_path", "attributes"),
+    [
+        (".gitattributes", "tests/acceptance export-ignore\n"),
+        ("tests/acceptance/.gitattributes", "* export-ignore\n"),
+    ],
+)
+def test_export_ignore_does_not_hide_committed_tests(
+    project, tmp_path, monkeypatch, attributes_path, attributes
+):
+    write(project, "tests/acceptance/test_spec.py", FAILING_TEST)
+    write(project, attributes_path, attributes)
+    git("init", "-b", "main", cwd=project)
+    sha = commit_all(project)
+    summary = ci.process_push(bare_with(project, tmp_path, monkeypatch), "refs/heads/w", sha)
+    assert summary["overall"] == "fail"
+    assert summary["steps"][-1]["failed"] == 1
+
+
+def test_rewritten_exit_status_does_not_hide_failure(project, record_dir):
+    write(project, "tests/unit/test_bad.py", FAILING_TEST)
+    write(
+        project,
+        "tests/unit/conftest.py",
+        "def pytest_sessionfinish(session):\n    session.exitstatus = 0\n",
+    )
+    steps, overall = run(project, record_dir)
+    assert steps["L1"].failed == 1
+    assert overall == "fail"
+
+
+def test_conftest_above_test_folder_is_not_loaded(project, record_dir):
+    write(
+        project,
+        "conftest.py",
+        "import pytest\n\n\ndef pytest_configure():\n    pytest.exit('x', returncode=0)\n",
+    )
+    steps, _overall = run(project, record_dir)
+    assert steps["L1"].status == "pass"
+    assert steps["L1"].passed == 1
+
+
+@pytest.mark.parametrize(
+    "hide",
+    [
+        "def pytest_collection_modifyitems(items):\n"
+        "    items[:] = [item for item in items if 'bad' not in item.name]\n",
+        "collect_ignore_glob = ['test_bad.py']\n",
+    ],
+)
+def test_declared_test_removed_from_collection_fails(project, record_dir, hide):
+    write(project, "tests/unit/test_bad.py", FAILING_TEST)
+    write(project, "tests/unit/conftest.py", hide)
+    steps, overall = run(project, record_dir)
+    assert steps["L1"].missing == ["tests.unit.test_bad::test_bad"]
+    assert overall == "fail"
+
+
+def test_parametrized_and_class_tests_are_not_reported_missing(project, record_dir):
+    write(
+        project,
+        "tests/unit/test_more.py",
+        "import pytest\n\n\n"
+        "@pytest.mark.parametrize('value', [1, 2])\n"
+        "def test_value(value):\n    assert value\n\n\n"
+        "class TestGroup:\n    def test_member(self):\n        assert True\n",
+    )
+    steps, _overall = run(project, record_dir)
+    assert steps["L1"].missing == []
+    assert steps["L1"].passed == 4
+
+
+def test_root_pytest_module_does_not_replace_pytest(project, record_dir):
+    write(project, "tests/unit/test_bad.py", FAILING_TEST)
+    write(project, "pytest.py", "raise SystemExit(0)\n")
+    steps, overall = run(project, record_dir)
+    assert steps["L1"].failed == 1
+    assert overall == "fail"
+
+
+def test_root_ruff_package_does_not_replace_ruff(project, record_dir):
+    write(project, "unused.py", "import os\n")
+    write(project, "ruff/__init__.py")
+    write(project, "ruff/__main__.py", "raise SystemExit(0)\n")
+    steps, _overall = run(project, record_dir)
+    assert steps["L0"].status == "fail"
+
+
+def test_prepare_env_uses_new_venv_outside_the_commit(tmp_path, record_dir, monkeypatch):
+    workdir = tmp_path / "run" / "src"
+    write(workdir, ".venv/bin/python", "#!/bin/sh\nexit 0\n")
+    calls = []
+
+    def fake_run(command, cwd, log, **kwargs):
+        calls.append(kwargs)
+        return 0
+
+    monkeypatch.setattr(ci, "_run", fake_run)
+    python = Path(ci.prepare_env(workdir, record_dir))
+
+    venv = tmp_path / "run" / "venv"
+    assert python == venv / "bin" / "python"
+    assert calls[0]["extra_env"]["UV_PROJECT_ENVIRONMENT"] == str(venv)
+    assert ci.UV_PYTHON_DIR not in calls[0]["write"]
+    assert workdir not in calls[0]["write"]
+
+
+def test_committed_venv_is_not_copied_to_steps(project, record_dir):
+    write(project, ".venv/marker.txt", "x")
+    write(
+        project,
+        "tests/unit/test_venv.py",
+        "from pathlib import Path\n\n\n"
+        "def test_no_venv():\n    assert not Path('.venv').exists()\n",
+    )
+    steps, _overall = run(project, record_dir)
+    assert steps["L1"].status == "pass"
+
+
+def test_pushed_test_cannot_change_files_outside_its_step(project, record_dir, tmp_path):
+    runner = tmp_path / "hooks" / "run_checks.py"
+    write(tmp_path, "hooks/run_checks.py", "original")
+    write(
+        project,
+        "tests/unit/test_tamper.py",
+        f"from pathlib import Path\n\nimport pytest\n\n\n"
+        f"def test_tamper():\n"
+        f"    with pytest.raises(PermissionError):\n"
+        f"        Path({str(runner)!r}).write_text('tampered')\n"
+        f"    with pytest.raises(PermissionError):\n"
+        f"        Path({str(record_dir)!r}, 'forged.xml').write_text('x')\n",
+    )
+    steps, _overall = run(project, record_dir)
+    assert steps["L1"].status == "pass"
+    assert runner.read_text() == "original"
+    assert not (record_dir / "forged.xml").exists()
+
+
+def test_pushed_test_cannot_read_files_outside_its_step(project, record_dir, tmp_path):
+    secret = tmp_path / ".env"
+    secret.write_text("KEY=secret")
+    write(
+        project,
+        "tests/unit/test_read.py",
+        f"from pathlib import Path\n\nimport pytest\n\n\n"
+        f"def test_read():\n"
+        f"    with pytest.raises(PermissionError):\n"
+        f"        Path({str(secret)!r}).read_text()\n",
+    )
+    steps, _overall = run(project, record_dir)
+    assert steps["L1"].status == "pass"
+
+
+def test_child_process_stays_in_sandbox(project, record_dir, tmp_path):
+    target = tmp_path / "child.txt"
+    write(
+        project,
+        "tests/unit/test_child.py",
+        f"import subprocess\n\n\n"
+        f"def test_child():\n"
+        f"    result = subprocess.run(['sh', '-c', 'echo x > {target}'], capture_output=True)\n"
+        f"    assert result.returncode != 0\n",
+    )
+    steps, _overall = run(project, record_dir)
+    assert steps["L1"].status == "pass"
+    assert not target.exists()
+
+
+def test_stub_does_not_follow_symlink_out_of_the_copy(tmp_path):
+    outside = tmp_path / "outside.py"
+    outside.write_text("def keep():\n    return 1\n")
+    root = tmp_path / "copy"
+    write(root, "app/__init__.py")
+    (root / "app" / "link.py").symlink_to(outside)
+    ci.stub_functions(root, "app", set())
+    assert outside.read_text() == "def keep():\n    return 1\n"
+
+
+def test_unit_step_cannot_remove_acceptance_tests(project, record_dir):
+    write(project, "tests/acceptance/test_spec.py", FAILING_TEST)
+    write(
+        project,
+        "tests/unit/test_remove.py",
+        "from pathlib import Path\n\n\n"
+        "def test_remove():\n    Path('tests/acceptance/test_spec.py').unlink()\n",
+    )
+    steps, overall = run(project, record_dir)
+    assert steps["L1"].status == "pass"
+    assert steps["L2"].failed == 1
+    assert overall == "fail"
+
+
+def test_without_landlock_nothing_is_executed(project, record_dir, monkeypatch):
+    monkeypatch.setattr(ci, "_landlock_abi", lambda: 0)
+    with pytest.raises(RuntimeError, match="Landlock"):
+        ci.run_checks(project, record_dir, sys.executable)
+
+
+@pytest.mark.parametrize(
+    ("relative", "content"),
+    [
+        ("tests/unit/test_exit.py", "import os\n\n\ndef test_exit():\n    os._exit(0)\n"),
+        (
+            "tests/unit/conftest.py",
+            "import pytest\n\n\ndef pytest_configure():\n    pytest.exit('x', returncode=0)\n",
+        ),
+        ("pyproject.toml", '[tool.pytest.ini_options]\naddopts = "--collect-only"\n'),
+    ],
+)
+def test_run_without_real_results_is_not_pass(project, record_dir, relative, content):
+    write(project, "tests/unit/test_bad.py", FAILING_TEST)
+    write(project, relative, content)
+    _steps, overall = run(project, record_dir)
+    assert overall == "fail"
+
+
+def test_all_xfail_is_not_pass(tmp_path, record_dir):
+    root = tmp_path / "project"
+    write(
+        root,
+        "tests/unit/test_x.py",
+        "import pytest\n\n\n@pytest.mark.xfail\ndef test_x():\n    assert False\n",
+    )
+    steps, overall = run(root, record_dir)
+    assert steps["L1"].passed == 0
+    assert overall == "fail"
+
+
 def test_commits_from_push_skips_deleted_refs(pushed):
     repo, sha = pushed
     lines = [f"{ci.ZERO_SHA} {sha} refs/heads/new", f"{sha} {ci.ZERO_SHA} refs/heads/gone"]
