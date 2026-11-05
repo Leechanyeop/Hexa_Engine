@@ -130,7 +130,9 @@ Task에는 사람이 읽는 표시용 코드 `code`(예: `T-0012`, 프로젝트 
 | task\_id | FK → Task | 뒤에 오는 작업 |
 | depends\_on\_id | FK → Task | 먼저 끝나야 하는 작업 |
 
-`(task_id, depends_on_id)`는 유일하며, 삽입 시 순환 여부를 검사한다. 선행 작업이 모두 `done`이면 `todo` → `ready`로 자동 전환한다.
+`(task_id, depends_on_id)`는 유일하며, 삽입 시 순환 여부를 검사한다. 선행 작업이 모두 `done` 또는 `skipped`이면 `todo` → `ready`로 자동 전환한다. 진행 중(`in_progress`) 작업에 아직 끝나지 않은 선행 작업을 추가하는 요청은 거부한다(409).
+
+작업을 건너뛰면(`skipped`) 뒤 작업의 선행 조건이 충족된 것으로 본다. 영향이 크므로 건너뛰기 전에 영향받는 뒤 작업 목록을 보여주고 사용자 확인을 받는다.
 
 ### Decision
 
@@ -161,6 +163,7 @@ Task에는 사람이 읽는 표시용 코드 `code`(예: `T-0012`, 프로젝트 
 | project\_id, kind, status | PipelineRun | 실행 종류(design · revise), 상태(running · done · failed · over\_budget) |
 | rounds, budget\_tokens, used\_tokens | PipelineRun | 검토 횟수와 예산 |
 | run\_id, step | AICallLog | draft · review · revise |
+| agent\_run\_id | AICallLog | FK → AgentRun, nullable. AgentRun 단위가 아닌 호출이면 null |
 | provider, model | AICallLog | anthropic / openai, 모델명 |
 | prompt\_hash, input\_tokens, output\_tokens | AICallLog | 프롬프트 원문은 파일로, 해시만 DB에 |
 | cost\_usd, latency\_ms, error | AICallLog | 비용, 지연, 오류 |
@@ -243,7 +246,9 @@ REST API는 `/api/v1` 아래에 둔다. Telegram 봇과 이후 웹 대시보드�
 | POST | /tasks/{id}/start | in\_progress로 변경 |
 | POST | /tasks/{id}/complete | 완료 요청 (actual\_min, 메모, 검증 결과) |
 | POST | /tasks/{id}/block | blocked + 사유 |
-| POST | /tasks/{id}/dependencies | 선행 작업 추가 (순환이면 409) |
+| GET | /tasks/{id}/skip-preview | 건너뛰면 영향받는 뒤 작업 목록 |
+| POST | /tasks/{id}/skip | 건너뛰기 (확인한 영향 목록이 현재와 다르면 409) |
+| POST | /tasks/{id}/dependencies | 선행 작업 추가 (순환이거나, 진행 중 작업에 미완료 선행 작업을 추가하면 409) |
 
 ### Context & Knowledge
 
@@ -414,7 +419,7 @@ MVP 1의 스케줄러는 시간 블록을 배정하지 않는다. 대신 매일 
 
 ### 오늘의 작업 선정
 
-1. 상태가 `ready`인 작업만 후보로 둔다 (선행 작업이 모두 done).
+1. 상태가 `ready`인 작업만 후보로 둔다 (선행 작업이 모두 done 또는 skipped).
 2. 활성 프로젝트의 활성 단계 작업을 우선한다.
 3. 정렬: 마감일 임박 → 우선순위 → 단계 순서 → 생성 순.
 4. 하루 작업 가능 시간(설정값, 예: 180분)을 넘지 않을 때까지 `estimate_min`을 더해 자른다.

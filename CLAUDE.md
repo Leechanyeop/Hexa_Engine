@@ -27,6 +27,8 @@
 
 - Python 3.12, FastAPI, SQLAlchemy 2.x, Alembic, APScheduler, python-telegram-bot v21.
 - 스키마 변경은 항상 Alembic 마이그레이션으로 한다.
+- LLM 호출 중에는 DB 트랜잭션을 열어두지 않는다.
+- 설계 문서와 다르게 정한 규칙은 `docs/decisions.md`에 날짜와 이유를 적는다.
 - 새 기능은 테스트와 함께 추가하고, 커밋 전 `pytest`와 `ruff`를 통과시킨다.
 - 커밋은 작은 단위로, 메시지에 설계 문서의 단계(예: `MVP 1-1`)를 적는다.
 - 하드웨어(아두이노, 측정 장비, 로봇)를 제어하는 코드는 사용자의 명시적 요청 없이 실행하지 않는다.
