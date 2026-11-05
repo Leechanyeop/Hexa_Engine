@@ -672,10 +672,75 @@ def main_line(sha: str, ref: str = "refs/heads/main") -> str:
     return f"{ci.ZERO_SHA} {sha} {ref}"
 
 
-def history(repo: Path, sha: str, overall: str) -> None:
+def history(repo: Path, sha: str, overall: str, l2: str | None = "pass") -> None:
+    steps = [{"level": "L2", "name": "acceptance", "status": l2}] if l2 else []
     (repo / "ci").mkdir(exist_ok=True)
     with (repo / "ci" / "history.jsonl").open("a") as records:
-        records.write(json.dumps({"sha": sha, "overall": overall}) + "\n")
+        records.write(json.dumps({"sha": sha, "overall": overall, "steps": steps}) + "\n")
+
+
+def approvals(repo: Path) -> list[dict]:
+    return [json.loads(line) for line in (repo / "ci" / "approvals.jsonl").read_text().splitlines()]
+
+
+@pytest.mark.parametrize("l2", ["empty", None])
+def test_approve_refuses_missing_l2_without_reason(tmp_path, l2):
+    repo, sha = tmp_path / "server.git", "a" * 40
+    repo.mkdir()
+    history(repo, sha, "pass", l2=l2)
+    assert "--no-l2" in ci.approve(repo, sha)
+    assert "--no-l2" in ci.approve(repo, sha, no_l2_reason="  \n")
+    assert not (repo / "ci" / "approvals.jsonl").exists()
+    assert ci.check_main_push(repo, [main_line(sha)])
+
+
+def test_approve_records_no_l2_reason(tmp_path):
+    repo, sha = tmp_path / "server.git", "a" * 40
+    repo.mkdir()
+    history(repo, sha, "pass", l2="empty")
+    assert ci.approve(repo, sha, no_l2_reason="  인수 테스트 전 CI 수정  ") is None
+    assert approvals(repo)[0]["no_l2_reason"] == "인수 테스트 전 CI 수정"
+    assert ci.check_main_push(repo, [main_line(sha)]) == []
+
+
+def test_approve_refuses_no_l2_when_l2_ran(tmp_path):
+    repo, sha = tmp_path / "server.git", "a" * 40
+    repo.mkdir()
+    history(repo, sha, "pass")
+    assert "쓸 수 없습니다" in ci.approve(repo, sha, no_l2_reason="이유")
+    assert not (repo / "ci" / "approvals.jsonl").exists()
+    assert ci.approve(repo, sha) is None
+    assert "no_l2_reason" not in approvals(repo)[0]
+
+
+def test_no_l2_reason_does_not_override_failed_ci(tmp_path):
+    repo, sha = tmp_path / "server.git", "a" * 40
+    repo.mkdir()
+    history(repo, sha, "fail", l2="empty")
+    assert "PASS" in ci.approve(repo, sha, no_l2_reason="이유")
+
+
+def test_acceptance_guard_does_not_count_as_l2_run(tmp_path):
+    repo, sha = tmp_path / "server.git", "a" * 40
+    (repo / "ci").mkdir(parents=True)
+    record = {
+        "sha": sha,
+        "overall": "pass",
+        "steps": [{"level": "L2", "name": "acceptance_guard", "status": "pass"}],
+    }
+    (repo / "ci" / "history.jsonl").write_text(json.dumps(record) + "\n")
+    assert "--no-l2" in ci.approve(repo, sha)
+
+
+def test_main_refuses_approval_without_reason_when_l2_is_missing(tmp_path):
+    """규칙 전에 남은 승인이나 승인 뒤 다시 실행된 기록으로 L2 없는 커밋이 main에 가지 않는다."""
+    repo, sha = tmp_path / "server.git", "a" * 40
+    repo.mkdir()
+    history(repo, sha, "pass")
+    assert ci.approve(repo, sha) is None
+    assert ci.check_main_push(repo, [main_line(sha)]) == []
+    history(repo, sha, "pass", l2="empty")
+    assert "--no-l2" in ci.check_main_push(repo, [main_line(sha)])[0]
 
 
 def test_main_push_needs_pass_record_and_approval(tmp_path):

@@ -1,9 +1,16 @@
 #!/bin/sh
-# 사용자 승인 표시. git 계정으로 실행한다: sudo -u git -H <저장소>/hooks/approve <전체 sha>
+# 사용자 승인 표시. git 계정으로 실행한다:
+#   sudo -u git -H <저장소>/hooks/approve <전체 sha>
+#   sudo -u git -H <저장소>/hooks/approve <전체 sha> --no-l2 "이유"   (L2가 없는 커밋만)
 set -eu
-[ $# -eq 1 ] || { echo "사용법: approve <전체 sha>" >&2; exit 2; }
+usage() { echo '사용법: approve <전체 sha> [--no-l2 "이유"]' >&2; exit 2; }
+case $# in
+    1) ;;
+    3) [ "$2" = --no-l2 ] || usage ;;
+    *) usage ;;
+esac
 hooks=$(dirname "$(readlink -f "$0")")
 PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 export PATH
 cd "$hooks/.."
-exec uv run --no-project --python 3.12 python "$hooks/run_checks.py" --approve "$PWD" "$1"
+exec uv run --no-project --python 3.12 python "$hooks/run_checks.py" --approve "$PWD" "$@"

@@ -668,23 +668,34 @@ def commits_from_push(repo: Path, lines: list[str]) -> list[tuple[str, str, str]
     return commits
 
 
-def _latest_status(repo: Path, sha: str) -> str | None:
+def _latest_record(repo: Path, sha: str) -> dict | None:
     history = repo / "ci" / "history.jsonl"
     if not history.exists():
         return None
-    status = None
+    latest = None
     for line in history.read_text().splitlines():
         record = json.loads(line)
         if record.get("sha") == sha:
-            status = record.get("overall")
-    return status
+            latest = record
+    return latest
 
 
-def _is_approved(repo: Path, sha: str) -> bool:
-    approvals = repo / "ci" / "approvals.jsonl"
-    if not approvals.exists():
-        return False
-    return any(json.loads(line)["sha"] == sha for line in approvals.read_text().splitlines())
+def _l2_missing(record: dict) -> bool:
+    """인수 테스트가 실행되지 않은 기록인가. L2 단계가 없는 기록도 실행되지 않은 것으로 본다."""
+    steps = [
+        step
+        for step in record.get("steps", [])
+        if step.get("level") == "L2" and step.get("name") != "acceptance_guard"
+    ]
+    return not steps or any(step.get("status") == "empty" for step in steps)
+
+
+def _approvals(repo: Path, sha: str) -> list[dict]:
+    path = repo / "ci" / "approvals.jsonl"
+    if not path.exists():
+        return []
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    return [record for record in records if record["sha"] == sha]
 
 
 def check_main_push(repo: Path, lines: list[str]) -> list[str]:
@@ -694,24 +705,44 @@ def check_main_push(repo: Path, lines: list[str]) -> list[str]:
         _old, new, ref = line.split()
         if ref != MAIN_REF or new == ZERO_SHA:
             continue
-        status = _latest_status(repo, new)
+        record = _latest_record(repo, new)
+        status = record.get("overall") if record else None
         if status != "pass":
             problems.append(f"{new[:12]}: CI PASS 기록이 없습니다 (최근 결과: {status})")
-        if not _is_approved(repo, new):
+        approvals = _approvals(repo, new)
+        if not approvals:
             problems.append(f"{new[:12]}: 사용자 승인 표시가 없습니다")
+        elif (
+            record
+            and _l2_missing(record)
+            and not any(approval.get("no_l2_reason") for approval in approvals)
+        ):
+            problems.append(f"{new[:12]}: L2 없음을 승인한 이유(--no-l2)가 없습니다")
     return problems
 
 
-def approve(repo: Path, sha: str) -> str | None:
-    """승인 표시를 남긴다. PASS 기록이 없는 커밋은 승인하지 않고 이유를 돌려준다."""
-    status = _latest_status(repo, sha)
+def approve(repo: Path, sha: str, no_l2_reason: str | None = None) -> str | None:
+    """승인 표시를 남긴다. 승인할 수 없으면 이유를 돌려준다.
+
+    PASS 기록이 없으면 거부한다. L2가 실행되지 않았으면 no_l2_reason이 있을 때만 승인한다.
+    """
+    latest = _latest_record(repo, sha)
+    status = latest.get("overall") if latest else None
     if status != "pass":
         return f"{sha[:12]}: CI PASS 기록이 없어 승인할 수 없습니다 (최근 결과: {status})"
+    reason = no_l2_reason.strip() if no_l2_reason is not None else None
+    if _l2_missing(latest):
+        if not reason:
+            return f'{sha[:12]}: L2가 없습니다. 그래도 승인하려면 --no-l2 "이유"를 주세요'
+    elif no_l2_reason is not None:
+        return f"{sha[:12]}: L2가 실행된 커밋에는 --no-l2를 쓸 수 없습니다"
     record = {
         "sha": sha,
         "approved_at": datetime.now(UTC).isoformat(),
         "by": os.environ.get("SUDO_USER") or os.environ.get("USER"),
     }
+    if reason:
+        record["no_l2_reason"] = reason
     with (repo / "ci" / "approvals.jsonl").open("a") as approvals:
         approvals.write(json.dumps(record, ensure_ascii=False) + "\n")
     return None
@@ -755,7 +786,8 @@ def main() -> int:
             print(f"[CI] main push 거부: {problem}", flush=True)
         return 1 if problems else 0
     if args[0] == "--approve":
-        problem = approve(Path(args[1]).resolve(), args[2])
+        # hooks/approve가 인자 형식을 확인한다: <sha> [--no-l2 <이유>]
+        problem = approve(Path(args[1]).resolve(), args[2], args[4] if len(args) > 4 else None)
         print(f"[CI] 승인 거부: {problem}" if problem else f"[CI] 승인 표시: {args[2]}", flush=True)
         return 1 if problem else 0
     repo = Path(args[0]).resolve()

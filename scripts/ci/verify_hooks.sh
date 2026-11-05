@@ -23,7 +23,7 @@ check() { # 설명 기대값(ok|reject) 명령...
         | grep -v '실행 중' | cut -c1-110 | sed 's/^/    /'
 }
 approve() {
-    if [ "$mode" = sudo ]; then sudo -u git -H "$repo/hooks/approve" "$1"; else "$repo/hooks/approve" "$1"; fi
+    if [ "$mode" = sudo ]; then sudo -u git -H "$repo/hooks/approve" "$@"; else "$repo/hooks/approve" "$@"; fi
 }
 
 git clone -q "$(git rev-parse --show-toplevel)" "$work/w"
@@ -44,7 +44,12 @@ check "4. 실패 커밋 승인 시도" reject approve "$bad"
 check "5. 실패 커밋을 main에 push" reject git push origin HEAD:refs/heads/main
 git reset -q --hard "$good"
 
-check "6. 통과 커밋 승인" ok approve "$good"
+if git cat-file -e "$good:tests/acceptance" 2>/dev/null; then
+    check "6. 통과 커밋 승인" ok approve "$good"
+else
+    check "6-1. L2 없는 커밋을 이유 없이 승인" reject approve "$good"
+    check "6-2. L2 없는 커밋을 --no-l2 이유로 승인" ok approve "$good" --no-l2 "verify_hooks 시험"
+fi
 check "7. 승인된 통과 커밋을 main에 push" ok git push origin HEAD:refs/heads/main
 check "8. 브랜치 삭제" reject git push origin --delete "verify-bad-$stamp"
 git commit -q --allow-empty -m "다음 커밋"

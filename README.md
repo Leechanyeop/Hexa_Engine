@@ -26,7 +26,7 @@ curl http://127.0.0.1:8020/api/v1/health
 
 ## CI
 
-GitHub remote가 없어 서버 git hook으로 실행한다. push마다 ruff(L0), 단위 테스트와 `tests/regression/`(L1), `tests/acceptance/`(L2)를 실행하고, 결과를 push 출력과 저장소의 `ci/`에 남긴다. 저장소는 git 계정 소유 `/home/git/Haxa_Engine.git`이다(`scripts/ci/setup_git_account.sh` 실행 후). `main`은 PASS와 승인 표시가 있는 커밋만 받는다: `sudo -u git -H /home/git/Haxa_Engine.git/hooks/approve <sha>`. 실패해도 push는 거부되지 않으므로 결과를 확인해야 한다.
+GitHub remote가 없어 서버 git hook으로 실행한다. push마다 ruff(L0), 단위 테스트와 `tests/regression/`(L1), `tests/acceptance/`(L2)를 실행하고, 결과를 push 출력과 저장소의 `ci/`에 남긴다. 저장소는 git 계정 소유 `/home/git/Haxa_Engine.git`이다(`scripts/ci/setup_git_account.sh` 실행 후). `main`은 PASS와 승인 표시가 있는 커밋만 받는다: `sudo -u git -H /home/git/Haxa_Engine.git/hooks/approve <sha>`. L2가 없는 커밋은 뒤에 `--no-l2 "이유"`를 붙여야 승인된다. 작업 브랜치는 CI가 실패해도 push가 거부되지 않으므로 결과를 확인해야 한다.
 
 push된 코드는 Landlock 안에서 실행되므로 커널이 Landlock을 지원해야 한다. 지원하지 않으면 실행하지 않고 오류로 기록한다.
 
