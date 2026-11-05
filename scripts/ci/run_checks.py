@@ -223,7 +223,7 @@ def run_stub_check(
             stub_functions(migration_stub, "migrations/versions", set())
         survived &= _surviving_tests(migration_stub, "stub_migrations", python, record_dir)
 
-    kept = sorted(f"{path}:{line}" for path, line in keep if path.startswith("app/") and line > 1)
+    kept = sorted(f"{path}:{line}" for path, line in keep if path.startswith("app/"))
     return sorted(passed & survived), kept
 
 
