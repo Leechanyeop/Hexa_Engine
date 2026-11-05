@@ -134,6 +134,12 @@ Task에는 사람이 읽는 표시용 코드 `code`(예: `T-0012`, 프로젝트 
 
 작업을 건너뛰면(`skipped`) 뒤 작업의 선행 조건이 충족된 것으로 본다. 영향이 크므로 건너뛰기 전에 영향받는 뒤 작업 목록을 보여주고 사용자 확인을 받는다.
 
+추가 전이 규칙은 다음과 같다.
+
+- `ready` 작업은 `start` 없이 바로 `done`으로 완료할 수 있다.
+- `blocked` 작업은 `start`로 재개한다.
+- 다른 프로젝트의 작업은 선행 작업으로 지정할 수 없다(409).
+
 ### Decision
 
 | 컬럼 | 타입 | 설명 |
@@ -272,6 +278,66 @@ REST API는 `/api/v1` 아래에 둔다. Telegram 봇과 이후 웹 대시보드�
 - 상태 전이 규칙 위반은 `409 Conflict`(예: 선행 작업이 남은 작업의 start).
 - 요청·응답 스키마는 Pydantic 모델로 정의하고, FastAPI가 OpenAPI 문서를 자동 생성한다.
 
+### 공개 계약: 작업 API (MVP 1-1)
+
+인수 테스트의 기준이다. 인수 테스트는 이 절과 2장, 4장의 공개 계약만 보고 작성하며, 여기 없는 이름에 의존하지 않는다. 표의 API는 Telegram 등 다른 채널이 생기기 전 MVP 1-1에서 먼저 구현한다.
+
+**실행 방법**
+
+| 항목 | 계약 |
+| --- | --- |
+| 앱 | `app.main:app` (ASGI). `uvicorn app.main:app --port <포트>`로 실행한다 |
+| 작업 디렉터리 | 저장소 루트 |
+| DB | 환경 변수 `DATABASE_URL`(예: `sqlite:////tmp/x/aos.db`). 프로세스 시작 시 한 번 읽는다 |
+| 스키마 생성 | 같은 환경 변수로 `alembic upgrade head` |
+| 인증 키 | 환경 변수 `API_KEY`. 비어 있거나 없으면 인증이 필요한 요청을 모두 거부한다 |
+| 테스트 데이터 | 작업을 만드는 API는 MVP 1-1에 없다. `app.models`의 `Project`, `Phase`, `Task`, `TaskDependency`와 2장의 컬럼으로 DB에 직접 넣는다. `id`, `created_at`, `updated_at`은 생략할 수 있다. `Task`의 필수 값은 `project_id`, `phase_id`, `code`, `title`, `type`, `status`다 |
+
+**인증과 응답**
+
+- `/health`를 뺀 표의 모든 경로는 헤더 `X-API-Key`가 필요하다. 없거나 틀리면 401이다.
+- 성공은 200과 `{"data": …, "error": null}`, 실패는 `{"data": null, "error": "<메시지>"}`다.
+- 없는 작업은 404, 요청 본문 검증 실패는 422, 전이 규칙 위반은 409다.
+
+**경로**
+
+| 메서드 | 경로 | 요청 본문 | 성공 시 `data` |
+| --- | --- | --- | --- |
+| GET | `/api/v1/health` | 없음 | `{"status": "ok", "env": …}` |
+| POST | `/api/v1/tasks/{id}/start` | 없음 | 작업 |
+| POST | `/api/v1/tasks/{id}/complete` | 없거나 `{"actual_min": 0 이상 정수, "note": 문자열}`, 둘 다 선택 | 작업 |
+| POST | `/api/v1/tasks/{id}/block` | `{"reason": 비어 있지 않은 문자열, "failure_category": 선택}` | 작업 |
+| POST | `/api/v1/tasks/{id}/dependencies` | `{"depends_on_id": 선행 작업 id}` | 뒤 작업 |
+| GET | `/api/v1/tasks/{id}/skip-preview` | 없음 | 영향받는 작업 목록 |
+| POST | `/api/v1/tasks/{id}/skip` | `{"confirmed_affected_ids": [id, …], "note": 선택}` | 작업 |
+
+작업 응답에는 `id`, `code`, `status`, `actual_min`이 있다. 영향받는 작업 항목에는 `id`, `code`, `title`, `status`, `will_become_ready`가 있다. `failure_category`는 2장 TaskLog의 분류 값이다. 상태 변경마다 `TaskLog` 한 건이 `channel = api`로 남는다.
+
+**상태 전이**
+
+| 요청 | 허용되는 현재 상태 | 결과 | 그 밖의 상태 |
+| --- | --- | --- | --- |
+| start | `ready`, 그리고 선행 작업이 모두 끝난 `blocked` | `in_progress` | 409 |
+| complete | `ready`, `in_progress` | `done` | 409 |
+| block | `todo`, `ready`, `in_progress` | `blocked` | 409 |
+| skip | `done`, `skipped`를 뺀 모든 상태 | `skipped` | 409 |
+
+**의존성과 건너뛰기**
+
+- 끝난 작업은 `done` 또는 `skipped`다. 선행 작업이 모두 끝나면 `todo` 작업은 `ready`가 된다.
+- 다음 의존성 추가는 409이고 아무것도 저장하지 않는다: 순환(자기 자신 포함), 이미 등록된 쌍, 다른 프로젝트의 작업, 끝나지 않은 선행 작업을 `in_progress` 작업에 추가.
+- `ready` 작업에 끝나지 않은 선행 작업을 추가하면 200이고 그 작업은 `todo`로 돌아간다.
+- `skip-preview`는 끝나지 않은 뒤 작업을 전이적으로 돌려주되 이미 끝난 작업 너머로는 가지 않는다. `will_become_ready`는 이 작업을 건너뛰면 그 뒤 작업이 `ready`가 되는지를 뜻한다.
+- `skip`의 `confirmed_affected_ids`가 현재 영향 목록과 집합으로 다르면 409이고 상태를 바꾸지 않는다.
+
+**미정 (인수 테스트 대상이 아니다)**
+
+- 끝난 작업에 끝나지 않은 선행 작업을 추가하는 요청
+- 미리보기 뒤 `will_become_ready`만 바뀐 경우의 `skip`
+- 공백만 있는 `reason`, `actual_min`의 상한, 짝 없는 서로게이트 문자열
+- `complete`의 검증 결과 필드 이름과 형식 (위 Tasks 표에는 있으나 정해지지 않았다)
+- 처리되지 않은 서버 오류(500)의 응답 형식
+
 ## 4. AI Pipeline
 
 설계 파이프라인은 Claude 초안 → GPT 검토 → Claude 반영의 고정 3단계이며, 검토는 최대 2라운드, 실행당 토큰 예산을 넘으면 즉시 멈춘다. 모든 단계의 출력은 JSON 스키마로 강제하고, 모든 호출은 `AICallLog`에 남긴다.
@@ -296,6 +362,49 @@ class LLMClient(Protocol):
 - 역할 매핑은 설정 파일에서 정한다: `designer: anthropic/<model>`, `reviewer: openai/<model>`. 모델명은 코드에 하드코딩하지 않는다.
 - 재시도: 네트워크·429·5xx 오류는 지수 백오프로 3회. 스키마 파싱 실패는 1회 재요청 후 실패 처리. 거절과 `max_tokens` 잘림은 재시도하지 않는다.
 - SDK 자체 재시도는 끄고, 재시도한 호출도 시도마다 `AICallLog`에 남긴다.
+
+### 공개 계약: LLMClient (MVP 1-2)
+
+인수 테스트의 기준이다. 실제 API는 호출하지 않는다. 어댑터는 `http_client`로 HTTP를 대체해 시험한다.
+
+**값과 오류** (`app.ai.client`)
+
+| 이름 | 계약 |
+| --- | --- |
+| `Message(role, content)` | `role`은 `"user"` 또는 `"assistant"` |
+| `LLMResult` | `text`, `parsed`, `input_tokens`, `output_tokens`, `cost_usd`, `model`. `model`은 실제로 응답한 모델이다 |
+| `ModelPrice(input, output)` | 100만 토큰당 USD. 비용은 `(입력 토큰 × input + 출력 토큰 × output) / 1,000,000` |
+| `LLMError` | 재시도하지 않는 실패의 기반 클래스. `input_tokens`, `output_tokens`, `cost_usd`, `model` 속성을 가진다 |
+| `LLMTransientError` | 네트워크 오류, 429, 5xx. `LLMError`의 하위 클래스 |
+| `LLMSchemaError` | 응답이 `response_schema`를 통과하지 못함 |
+| `LLMRefusalError` | 모델이 거절함 |
+| `LLMTruncatedError` | `max_tokens`에 걸려 잘림 |
+| `LLMConfigError` | 모델 설정이나 API 키 문제 |
+
+**클라이언트**
+
+| 이름 | 생성 | 동작 |
+| --- | --- | --- |
+| `app.ai.fake.FakeLLMClient` | `FakeLLMClient(responses=[…], input_tokens=, output_tokens=, cost_usd=, model=)` (`responses` 외 선택) | 항목을 순서대로 돌려준다. 문자열이나 `BaseModel`은 응답 텍스트, 예외는 그대로 던진다. 받은 호출은 `.calls`에 쌓인다 |
+| `app.ai.anthropic_client.AnthropicClient` | 키워드 전용 `api_key`, `model`, `prices`(모델명 → `ModelPrice`), `timeout_sec`, `http_client` | `provider = "anthropic"`. 거절·잘림·스키마 실패를 위 오류로 바꾼다 |
+| `app.ai.openai_client.OpenAIClient` | 키워드 전용 `api_key`, `model`, `price`, `timeout_sec`, `http_client` | `provider = "openai"`. 같은 `LLMResult`와 오류를 쓴다 |
+| `app.ai.retry.RetryingLLMClient` | `RetryingLLMClient(inner, sleep=비동기 함수)` | 일시적 오류는 처음 호출 뒤 3회까지 다시 보낸다(최대 4회 호출). 대기는 지수 백오프로 커진다. 스키마 실패는 1회 다시 보낸다(최대 2회 호출). 거절과 잘림은 다시 보내지 않는다 |
+| `app.ai.logged.LoggedLLMClient` | `LoggedLLMClient(inner, write_session_factory, prompt_log_dir, *, run_id, step, agent_run_id=None)` | 호출 한 번마다 `AICallLog` 한 건을 남긴다. `LLMError`로 실패한 호출도 `error`와 사용량을 남긴다. 프롬프트 원문은 `<prompt_log_dir>/<prompt_hash>.json`에 저장한다 |
+
+`http_client`는 `httpx2.AsyncClient`다. `write_session_factory`는 `app.db.make_session_factory(app.db.make_engine(url), write=True)`로 만든다. `run_id`는 2장의 `PipelineRun.id`이고 `step`은 `app.models.enums.PipelineStep`이다.
+
+**모델 설정** (`app.ai.registry`)
+
+- `load_model_config(path)`는 `[roles]`의 `역할 = "제공사/모델"`과 `[prices."모델"]`의 `input`, `output`을 읽어 `.roles[역할]`의 `.provider`, `.model`과 `.prices[모델]`을 돌려준다.
+- 형식이 틀린 역할, 가격이 없는 역할 모델, 없는 파일은 `LLMConfigError`다.
+
+**미정 (인수 테스트 대상이 아니다)**
+
+- `LLMError`가 아닌 예외로 끝난 호출과 취소된 호출의 `AICallLog` 기록
+- `retry-after` 값의 상한, 5xx의 `retry-after` 처리
+- `max_tokens`가 아닌 이유로 잘린 응답의 처리
+- 가격 값의 타입이 틀린 설정, 필드가 빠진 가격 항목
+- Anthropic 서버 측 fallback (`docs/decisions.md`의 승인 대기 항목)
 
 ### 실행 단계
 
