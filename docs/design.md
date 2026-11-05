@@ -66,7 +66,7 @@ Scheduler는 API를 거치지 않고 서비스 계층 안에서 Telegram으로 �
 
 ## 2. Database ERD
 
-MVP 1은 10개 테이블로 구성한다(에이전트 확장용 \`Agent\`, \`AgentRun\` 포함). 중심은 `Project → Phase → Task` 계층과, 작업 간 의존성을 담는 `TaskDependency`, 맥락을 담는 `Decision`, 비용·품질 추적을 위한 `AICallLog`다. 모든 테이블은 `id`(UUID 문자열), `created_at`, `updated_at`을 공통으로 가진다.
+MVP 1은 11개 테이블로 구성한다(에이전트 확장용 \`Agent\`, \`AgentRun\` 포함). 중심은 `Project → Phase → Task` 계층과, 작업 간 의존성을 담는 `TaskDependency`, 맥락을 담는 `Decision`, 비용·품질 추적을 위한 `AICallLog`다. 모든 테이블은 `id`(UUID 문자열), `created_at`, `updated_at`을 공통으로 가진다.
 
 ### 관계 요약
 
@@ -503,7 +503,8 @@ aos/
 │   │   ├── project.py          # Project, Phase
 │   │   ├── task.py             # Task, TaskDependency, TaskLog
 │   │   ├── decision.py         # Decision, DesignDoc
-│   │   └── ai_log.py           # PipelineRun, AICallLog
+│   │   ├── ai_log.py           # PipelineRun, AICallLog
+│   │   └── agent.py            # Agent, AgentRun
 │   ├── schemas/                # Pydantic 요청·응답 + AI 출력 스키마
 │   │   ├── api.py
 │   │   └── design.py           # DesignDraft, DesignReview
@@ -565,7 +566,7 @@ MVP 1은 6단계로 구현하며, 각 단계는 아래 완료 조건을 모두 �
 
 ### MVP 1-1 데이터 모델
 
-- [ ] 8개 테이블 모델 + 첫 Alembic 마이그레이션
+- [ ] 11개 테이블 모델(`Agent`, `AgentRun` 포함) + 첫 Alembic 마이그레이션
 - [ ] `task_service`: 상태 전이 규칙, 의존성 추가 시 순환 검사, 선행 완료 시 ready 자동 전환
 - [ ] 단위 테스트: 순환 거부, 선행 미완료 작업 start 시 409
 
