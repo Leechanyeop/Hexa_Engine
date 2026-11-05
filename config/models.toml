@@ -10,20 +10,43 @@ effort = "high"
 # 안전 분류기가 거절하면 서버가 다른 모델로 다시 실행한다. 끄려면 이 줄을 지운다.
 fallbacks = "default"
 
-# 100만 토큰당 USD. 가격이 없는 역할 모델은 시작 시 설정 오류로 처리한다.
+# 100만 토큰당 USD, 표준 처리 기준. 가격이 없는 역할 모델은 시작 시 설정 오류로 처리한다.
+# 비용 계산은 input, output만 쓴다. 캐시 가격, source, checked_at은 기록용이다.
 [prices."claude-opus-5-5"]
 input = 4.00
 output = 20.00
+cache_write_5m = 5.00
+cache_write_1h = 8.00
+cache_read = 0.20
+source = "https://platform.claude.com/docs/en/about-claude/pricing"
+checked_at = "2026-11-05"
 
 # fallbacks = "default"가 실행할 수 있는 모델
 [prices."claude-opus-5"]
 input = 5.00
 output = 25.00
+cache_write_5m = 6.25
+cache_write_1h = 10.00
+cache_read = 0.50
+source = "https://platform.claude.com/docs/en/about-claude/pricing"
+checked_at = "2026-11-05"
 
 [prices."claude-opus-4-8"]
 input = 5.00
 output = 25.00
+cache_write_5m = 6.25
+cache_write_1h = 10.00
+cache_read = 0.50
+source = "https://platform.claude.com/docs/en/about-claude/pricing"
+checked_at = "2026-11-05"
 
+# 272K 토큰 이하 기준. 초과분 가격(입력 4.00, 출력 15.00, 캐시 읽기 0.20, 쓰기 5.00/10.00)은
+# 비용 계산에 반영되지 않는다.
 [prices."gpt-6.1-sol"]
 input = 2.00
 output = 10.00
+cache_write_30m = 2.50
+cache_write_12h = 5.00
+cache_read = 0.10
+source = "https://developers.openai.com/api/docs/pricing"
+checked_at = "2026-11-05"

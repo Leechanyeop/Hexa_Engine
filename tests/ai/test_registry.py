@@ -1,5 +1,7 @@
 import asyncio
 import re
+import tomllib
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -16,6 +18,15 @@ from app.models import AICallLog
 from app.models.enums import PipelineStep
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_every_price_records_source_date_and_cache_prices():
+    raw = tomllib.loads((ROOT / "config" / "models.toml").read_text(encoding="utf-8"))
+    for price in raw["prices"].values():
+        assert price["source"].startswith("https://")
+        date.fromisoformat(price["checked_at"])
+        assert price["cache_read"] > 0
+        assert any(key.startswith("cache_write_") for key in price)
 
 
 def write_config(tmp_path, text):
