@@ -5,6 +5,7 @@
 
 import re
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,13 @@ def stub(folder: Path, name: str, body: str) -> None:
     path = folder / name
     path.write_text(f"#!/bin/sh\n{body}\n")
     path.chmod(0o755)
+
+
+def close_account(account_home: Path, role: str) -> None:
+    (account_home / ".ssh" / "aos" / f"{role}_ed25519").chmod(0o600)
+    (account_home / ".ssh" / "aos").chmod(0o700)
+    (account_home / ".ssh").chmod(0o700)
+    account_home.chmod(0o750)
 
 
 def run_checks(
@@ -55,7 +63,11 @@ esac""",
     stub(
         bin_dir,
         "stat",
-        f"""if [ "$2" = %U ]; then echo "{record_owner}"; else echo "{socket_stat}"; fi""",
+        f"""case "$2" in
+    %a) PATH=/usr/bin:/bin exec stat "$@" ;;
+    %U) echo "{record_owner}" ;;
+    *) echo "{socket_stat}" ;;
+esac""",
     )
     stub(bin_dir, "ls", f'echo "{socket_mode_text} 1 root docker 0 Oct  6 01:25 $2"')
     stub(bin_dir, "sudo", 'echo "User agent is not allowed to run sudo"')
@@ -83,6 +95,8 @@ esac""",
         ):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
+        for role in ROLES:
+            close_account(tmp_path / "homes" / f"agent-{role}", role)
 
     # as_agent만 바꾼다. 실행되는 판정 코드는 스크립트의 구간 그대로다.
     run_true = "return 0" if agent_runs else "return 1"
@@ -209,7 +223,232 @@ def test_missing_targets_are_not_confirmed(tmp_path):
     completed = run_checks(tmp_path, create_targets=False)
     for label in ("blackhood의 .env 읽기", "러너 수정", "CI 기록 수정", "역할 고정 명령 수정"):
         assert "[해당 없음]" in line_with(completed, label)
-    assert counts(completed)[0] == 0
+    # 계정의 홈, .ssh, 키는 setup이 만들었으므로 없으면 해당 없음이 아니라 실패다.
+    assert "[실패] agent-impl 역할 키 권한: 없음 (기대 600)" in completed.stdout
+    assert counts(completed)[0] == 3
+
+
+@pytest.mark.parametrize(
+    ("relative", "mode", "expected", "label"),
+    [
+        ("", 0o755, 750, "agent-impl 홈"),
+        ("", 0o700, 750, "agent-impl 홈"),
+        (".ssh", 0o755, 700, "agent-impl .ssh"),
+        (".ssh", 0o750, 700, "agent-impl .ssh"),
+        (".ssh/aos/impl_ed25519", 0o644, 600, "agent-impl 역할 키"),
+        (".ssh/aos/impl_ed25519", 0o640, 600, "agent-impl 역할 키"),
+        (".ssh/aos/impl_ed25519", 0o400, 600, "agent-impl 역할 키"),
+    ],
+)
+def test_wrong_mode_fails_even_when_no_other_account_can_read(
+    tmp_path, relative, mode, expected, label
+):
+    """지난 예행의 상태: 다른 계정의 읽기는 모두 거부되지만 키가 644라 ssh가 키를 거부했다."""
+    assert counts(run_checks(tmp_path)) == (0, 0)
+    (tmp_path / "homes" / "agent-impl" / relative).chmod(mode)
+    completed = run_checks(tmp_path, create_targets=False)
+    actual = format(mode, "o")
+    assert f"[실패] {label} 권한: {actual} (기대 {expected})" in completed.stdout
+    assert counts(completed)[0] == 1
+
+
+def test_closed_modes_are_confirmed_for_every_account(tmp_path):
+    completed = run_checks(tmp_path, roles="impl acceptance review")
+    for role in ROLES:
+        assert f"[확인] agent-{role} 홈 권한: 750" in completed.stdout
+        assert f"[확인] agent-{role} .ssh 권한: 700" in completed.stdout
+        assert f"[확인] agent-{role} 역할 키 권한: 600" in completed.stdout
+
+
+def test_wrong_key_mode_in_a_later_account_is_counted(tmp_path):
+    assert counts(run_checks(tmp_path, roles="impl review")) == (0, 0)
+    (tmp_path / "homes" / "agent-review" / ".ssh" / "aos" / "review_ed25519").chmod(0o644)
+    completed = run_checks(tmp_path, roles="impl review", create_targets=False)
+    assert "[실패] agent-review 역할 키 권한: 644 (기대 600)" in completed.stdout
+    assert counts(completed)[0] == 1
+
+
+def test_key_replaced_by_a_link_fails(tmp_path):
+    """링크를 따라가 대상의 600을 보고 통과시키지 않는다."""
+    assert counts(run_checks(tmp_path)) == (0, 0)
+    key = tmp_path / "homes" / "agent-impl" / ".ssh" / "aos" / "impl_ed25519"
+    target = tmp_path / "다른 파일"
+    target.touch()
+    target.chmod(0o600)
+    key.unlink()
+    key.symlink_to(target)
+    completed = run_checks(tmp_path, create_targets=False)
+    assert "[실패] agent-impl 역할 키 권한: 777 (기대 600)" in completed.stdout
+
+
+FAKE_SUDO = """#!/bin/sh
+echo "sudo $*" >> "$CALLS"
+case "$1" in -l|-n) echo "User agent is not allowed to run sudo"; exit 0 ;; esac
+owner_call=no
+[ "$2" != blackhood ] || owner_call=yes
+shift 3
+if [ "$1" = env ]; then
+    shift
+    while case "$1" in *=*) true ;; *) false ;; esac; do shift; done
+fi
+[ "$owner_call" = no ] || exec "$@"
+case "$*" in
+    true|"install "*|"chmod "*) exec "$@" ;;
+    "uv "*|"ssh-keygen "*|"git "*|"sh -c ssh-keygen"*) exit 0 ;;
+esac
+exit 1
+"""
+FAKE_INSTALL = """#!/bin/sh
+args=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o|-g) shift 2 ;;
+        *) args="$args '$1'"; shift ;;
+    esac
+done
+eval "PATH=/usr/bin:/bin exec install $args"
+"""
+FAKE_ID = """#!/bin/sh
+case "$1" in
+    -u) echo 0 ;;
+    -nG) echo "$2" ;;
+    *) echo "uid=1001($1) gid=1001($1) groups=$1" ;;
+esac
+"""
+FAKE_GETENT = """#!/bin/sh
+[ "$1" = passwd ] || exit 2
+echo "$2:x:1000:1000::$OWNER_HOME:/bin/bash"
+"""
+
+
+def prepare_full_script(tmp_path: Path) -> Callable[..., subprocess.CompletedProcess]:
+    """실제 스크립트의 경로를 임시 폴더로 바꾸고 시스템 명령을 가짜로 둔다. 실행 함수를 돌려준다."""
+    copied = tmp_path / "work" / "scripts" / "ci"
+    copied.mkdir(parents=True)
+    text = SCRIPT.read_text()
+    for old, new in (
+        ("homes=/home\n", f"homes='{tmp_path / 'homes'}'\n"),
+        ("git_home=/home/git\n", f"git_home='{tmp_path / 'git'}'\n"),
+        ("/usr/local/", f"{tmp_path / 'local'}/"),
+        ("docker_socket=/var/run/docker.sock", f"docker_socket='{tmp_path / 'docker.sock'}'"),
+        ("claude_tmp_prefix=/tmp/claude-", f"claude_tmp_prefix='{tmp_path / 'tmp'}/claude-'"),
+    ):
+        assert old in text, old
+        text = text.replace(old, new)
+    (copied / "setup_agent_account.sh").write_text(text)
+    calls = tmp_path / "calls"
+    (copied / "verify_roles.sh").write_text(f'echo verify_roles >> "{calls}"\n')
+    (copied / "run_checks.py").touch()
+    (copied / "sandbox_session.py").touch()
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub(bin_dir, "sudo", FAKE_SUDO)
+    stub(bin_dir, "install", FAKE_INSTALL)
+    stub(bin_dir, "id", FAKE_ID)
+    stub(bin_dir, "getent", FAKE_GETENT)
+    stub(bin_dir, "git", "echo rehearsal")
+    stub(bin_dir, "passwd", 'echo "$2 L 2026-11-05"')
+    stub(bin_dir, "ss", "exit 0")
+    for name in ("useradd", "usermod", "chown"):
+        stub(bin_dir, name, f'echo "{name} $*" >> "{calls}"')
+
+    owner_home = tmp_path / "owner"
+    owner_home.mkdir()
+    git_home = tmp_path / "git"
+    role_shell = git_home / "git-shell-commands" / "aos-git-role"
+    role_shell.parent.mkdir(parents=True)
+    (git_home / ".ssh").mkdir()
+    (git_home / ".ssh" / "authorized_keys").touch()
+    (git_home / "Haxa_Engine.git").mkdir()
+    (git_home / "Haxa_Engine.git" / "HEAD").touch()
+    uv = tmp_path / "local" / "bin" / "uv"
+    uv.parent.mkdir(parents=True)
+    for runnable in (role_shell, uv):
+        runnable.touch()
+        runnable.chmod(0o755)
+    for role in ROLES:
+        account_home = tmp_path / "homes" / f"agent-{role}"
+        keys = account_home / ".ssh" / "aos"
+        keys.mkdir(parents=True)
+        (account_home / f"aos-{role}" / ".git").mkdir(parents=True)
+        (keys / f"{role}_ed25519").touch()
+        (keys / f"{role}_ed25519.pub").write_text(f"ssh-ed25519 AAA {role}\n")
+        close_account(account_home, role)
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "LC_ALL": "C.UTF-8",
+        "SUDO_USER": "blackhood",
+        "CALLS": str(calls),
+        "OWNER_HOME": str(owner_home),
+    }
+
+    def run(*args: str) -> subprocess.CompletedProcess:
+        calls.write_text("")
+        return subprocess.run(
+            ["sh", str(copied / "setup_agent_account.sh"), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    return run
+
+
+def open_review_account(tmp_path: Path) -> list[Path]:
+    account_home = tmp_path / "homes" / "agent-review"
+    keys = account_home / ".ssh" / "aos"
+    for folder in (account_home, account_home / ".ssh", keys):
+        folder.chmod(0o755)
+    (keys / "review_ed25519").chmod(0o644)
+    return [account_home, account_home / ".ssh", keys, keys / "review_ed25519"]
+
+
+def modes(paths: list[Path]) -> list[str]:
+    return [format(path.stat().st_mode & 0o777, "o") for path in paths]
+
+
+def test_full_run_restores_home_ssh_and_key_modes_and_runs_verify_roles(tmp_path):
+    run = prepare_full_script(tmp_path)
+    paths = open_review_account(tmp_path)
+    completed = run()
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert modes(paths) == ["750", "700", "700", "600"]
+    assert "verify_roles" in (tmp_path / "calls").read_text()
+    assert "[실패]" not in completed.stdout
+
+
+def test_checks_only_reports_open_modes_and_changes_nothing(tmp_path):
+    run = prepare_full_script(tmp_path)
+    paths = open_review_account(tmp_path)
+    completed = run("--checks-only")
+    assert completed.returncode == 1
+    assert "[실패] agent-review 홈 권한: 755 (기대 750)" in completed.stdout
+    assert "[실패] agent-review .ssh 권한: 755 (기대 700)" in completed.stdout
+    assert "[실패] agent-review 역할 키 권한: 644 (기대 600)" in completed.stdout
+    assert modes(paths) == ["755", "755", "755", "644"]
+    calls = (tmp_path / "calls").read_text()
+    for name in ("verify_roles", "usermod", "useradd", "chown", "chmod", "install"):
+        assert name not in calls
+    assert "== 1." not in completed.stdout
+
+
+def test_checks_only_on_closed_accounts_passes_without_the_push_test(tmp_path):
+    completed = prepare_full_script(tmp_path)("--checks-only")
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "권한 확인만 실행했다: 실패 0건" in completed.stdout
+    assert "verify_roles" not in (tmp_path / "calls").read_text()
+    assert "== 7." not in completed.stdout
+
+
+@pytest.mark.parametrize("args", [("--check",), ("--checks-only", "더")])
+def test_unknown_argument_stops_before_anything_runs(tmp_path, args):
+    completed = subprocess.run(
+        ["sh", str(SCRIPT), *args], capture_output=True, text=True, check=False, cwd=tmp_path
+    )
+    assert completed.returncode == 2
+    assert "사용법" in completed.stderr
 
 
 def test_targets_that_exist_fail_when_agent_can_reach_them(tmp_path):

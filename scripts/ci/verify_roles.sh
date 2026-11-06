@@ -52,6 +52,9 @@ trap on_exit EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+shorten() { # 긴 줄을 글자 단위로 자른다. cut -c는 바이트로 잘라 한글을 깨뜨리고 C 로캘의 sed도 마찬가지다
+    LC_ALL=C.UTF-8 sed -E 's/^(.{110}).*$/\1/'
+}
 check() { # 설명 기대값(ok|reject) 명령... : 126 이상은 거부가 아니라 실행 이상이다 (없는 명령, 신호, git fatal, ssh 접속 실패)
     label=$1; expected=$2; shift 2
     current=$label
@@ -65,7 +68,7 @@ check() { # 설명 기대값(ok|reject) 명령... : 126 이상은 거부가 아�
     if [ "$result" = 틀림 ]; then
         tail -n 20 "$log" | sed 's/^/    /'
     else
-        sed 's/^remote: //; s/ *$//' "$log" | grep -E '\[CI\]' | cut -c1-110 | sed 's/^/    /'
+        sed 's/^remote: //; s/ *$//' "$log" | grep -E '\[CI\]' | shorten | sed 's/^/    /'
     fi
     rm -f "$log"
     current="$label 다음"

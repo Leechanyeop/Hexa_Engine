@@ -75,6 +75,22 @@ def test_wrong_result_shows_the_command_output_as_the_reason(script, tmp_path):
 
 
 @both
+@pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
+def test_long_ci_line_is_cut_by_characters_not_bytes(script, tmp_path, monkeypatch, locale):
+    """cut -c가 한글 중간을 잘라 예행 로그가 UTF-8이 아니게 되었다."""
+    monkeypatch.setenv("LC_ALL", locale)
+    long_line = "[CI] " + "가" * 200
+    body = (
+        f'say() {{ echo "remote: {long_line}"; echo "remote: [CI] 짧은 줄"; }}\n'
+        f'check "긴 줄" ok say\n{FINISH}'
+    )
+    # 줄이 깨지면 text=True의 UTF-8 디코딩에서 먼저 실패한다.
+    completed = run_verify(script, tmp_path, body)
+    assert f"    {long_line[:110]}\n" in completed.stdout
+    assert "    [CI] 짧은 줄\n" in completed.stdout
+
+
+@both
 def test_shell_ending_inside_a_check_is_reported_with_its_reason(script, tmp_path):
     """이번 결함의 형태: 시험 명령 안에서 셸이 끝나고, 이유는 check가 돌린 출력 파일에만 있다."""
     denied = tmp_path / "없는 폴더" / "x"

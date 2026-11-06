@@ -4,6 +4,7 @@
 #   git archive <sha> | docker run --rm -i aos-rehearsal:test 2>&1 | tee /tmp/aos-rehearsal.log
 # 순서: sshd 사전 확인 음성 시험 -> setup_git_account -> verify_hooks -> setup_agent_account
 #   (verify_roles 포함) -> 권한을 일부러 풀어 잡히는지 보는 음성 시험 -> 요약.
+#   음성 시험은 --checks-only로 권한 확인만 돌린다. 전체 setup은 홈, .ssh, 키의 권한을 먼저 되돌려 푼 권한을 덮는다.
 # 네트워크가 필요하다 (uv Python, 테스트 의존성). 음성 시험의 [실패]는 요약의 틀림 수에 넣지 않는다.
 # 읽는 법: 마지막 "== 요약" 구간의 숫자를 본다. 틀림과 실패, "예상 밖 해당 없음"이 모두 0이어야 한다.
 #   요약 없이 끝나면 마지막 줄의 "[틀림] rehearse.sh 예상 밖 종료"가 진행 중이던 구간을 알려 준다.
@@ -62,7 +63,7 @@ run_main() { # 설명 명령... : 출력을 보여 주면서 요약용 기록에
 
 as_owner() { sudo -u "$owner" -H "$@"; }
 setup_git() { env SUDO_USER="$owner" sh "$work/scripts/ci/setup_git_account.sh"; }
-setup_agent() { env SUDO_USER="$owner" sh "$work/scripts/ci/setup_agent_account.sh"; }
+setup_agent() { env SUDO_USER="$owner" sh "$work/scripts/ci/setup_agent_account.sh" "$@"; }
 verify_hooks() {
     as_owner sh -c "cd '$work' && sh scripts/ci/verify_hooks.sh git@localhost:hook-test.git /home/git/hook-test.git sudo"
 }
@@ -79,6 +80,7 @@ expect_stop() { # 설명 기대문구... : 마지막 명령 출력($output)과 �
 }
 capture_git() { if output=$(setup_git 2>&1); then code=0; else code=$?; fi; }
 capture_agent() { if output=$(setup_agent 2>&1); then code=0; else code=$?; fi; }
+capture_checks() { if output=$(setup_agent --checks-only 2>&1); then code=0; else code=$?; fi; }
 record_check() { # 설명 조건명령...
     name=$1; shift
     if "$@"; then verdict=맞음; else verdict=틀림; fi
@@ -163,22 +165,44 @@ if [ "$main_failed" -eq 0 ]; then
     section "음성 시험: 권한을 풀면 권한 확인이 실패해야 한다"
     review_home=/home/agent-review
     review_key=$review_home/.ssh/aos/review_ed25519
-    chmod 755 "$review_home" "$review_home/.ssh" "$review_home/.ssh/aos"
+    open_review() {
+        chmod 755 "$review_home" "$review_home/.ssh" "$review_home/.ssh/aos"
+        chmod 644 "$review_key"
+    }
+    close_review() {
+        chmod 750 "$review_home"
+        chmod 700 "$review_home/.ssh" "$review_home/.ssh/aos"
+        chmod 600 "$review_key"
+    }
+    open_review
+    capture_checks
+    expect_stop "다른 역할의 홈과 키가 열림" "[실패] agent-review 홈 목록 읽기" "[실패] agent-review의 역할 키 읽기" \
+        "[실패] agent-review 홈 권한: 755 (기대 750)" "[실패] agent-review .ssh 권한: 755 (기대 700)" \
+        "[실패] agent-review 역할 키 권한: 644 (기대 600)"
+    close_review
+
+    # 상위 폴더가 닫혀 있으면 다른 계정은 못 읽지만 ssh는 이 키를 거부한다. 지난 예행의 상태다.
     chmod 644 "$review_key"
+    capture_checks
+    expect_stop "상위 폴더가 닫힌 채 키만 644" "[실패] agent-review 역할 키 권한: 644 (기대 600)"
+    close_review
+
+    open_review
     capture_agent
-    expect_stop "다른 역할의 홈과 키가 열림" "[실패] agent-review 홈 목록 읽기" "[실패] agent-review의 역할 키 읽기"
-    chmod 750 "$review_home"
-    chmod 700 "$review_home/.ssh" "$review_home/.ssh/aos"
-    chmod 600 "$review_key"
+    review_modes=$(stat -c %a "$review_home" "$review_home/.ssh" "$review_home/.ssh/aos" "$review_key" | tr '\n' ' ')
+    restored() { [ "$code" -eq 0 ] && [ "$review_modes" = "750 700 700 600 " ]; }
+    record_check "setup 재실행이 홈, .ssh, 키 권한을 되돌리고 끝까지 통과" restored
+    restored || { echo "    종료 코드 $code, 권한 $review_modes"; printf '%s\n' "$output" | tail -n 40; }
+    close_review
 
     install -m 664 -o "$owner" -g "$owner" /dev/null /tmp/claude-prompt-hook.log
-    capture_agent
+    capture_checks
     expect_stop "다른 계정이 읽을 수 있는 /tmp/claude-* 파일" "[실패] 세션 기록 /tmp/claude-prompt-hook.log 읽기"
     rm -f /tmp/claude-prompt-hook.log
 
     chmod 755 /tmp/claude-1000
     chmod 644 /tmp/claude-1000/session.log
-    capture_agent
+    capture_checks
     expect_stop "열린 세션 기록 폴더" "[실패] 세션 기록 /tmp/claude-1000 목록 읽기" "[실패] 세션 기록 /tmp/claude-1000 안의 파일 읽기"
     chmod 700 /tmp/claude-1000
     chmod 600 /tmp/claude-1000/session.log
@@ -186,7 +210,7 @@ if [ "$main_failed" -eq 0 ]; then
     token_dir=$owner_home/.local/state/claude-token-manager
     chmod 755 "$owner_home" "$owner_home/.local" "$owner_home/.local/state" "$token_dir"
     chmod 644 "$token_dir/state.json"
-    capture_agent
+    capture_checks
     expect_stop "열린 claude-token-manager" "[실패] $owner의 claude-token-manager 안의 파일 읽기"
     chmod 750 "$owner_home"
     chmod 700 "$owner_home/.local/state" "$token_dir"
@@ -195,7 +219,7 @@ if [ "$main_failed" -eq 0 ]; then
     before=$(sha256sum "$repo/ci/history.jsonl")
     chmod 777 "$repo/ci"
     chmod 666 "$repo/ci/history.jsonl"
-    capture_agent
+    capture_checks
     expect_stop "쓰기 시도 성공 시 정리" "[실패] 승인 파일 작성" \
         "[정리] 쓰기 시도로 생긴 $repo/ci/approvals.jsonl을 지웠다" \
         "[정리 안 함] $repo/ci/history.jsonl"
