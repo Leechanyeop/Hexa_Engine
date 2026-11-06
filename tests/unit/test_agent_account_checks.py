@@ -381,6 +381,8 @@ def prepare_full_script(tmp_path: Path) -> Callable[..., subprocess.CompletedPro
         "SUDO_USER": "blackhood",
         "CALLS": str(calls),
         "OWNER_HOME": str(owner_home),
+        # setup의 mktemp가 시험 폴더 밖에 쓰지 않게 한다. CI 샌드박스는 /tmp 쓰기를 막는다.
+        "TMPDIR": str(tmp_path),
     }
 
     def run(*args: str) -> subprocess.CompletedProcess:
