@@ -3,6 +3,61 @@
 #   sh scripts/ci/verify_hooks.sh <remote> <저장소 경로> [sudo]
 # sudo를 주면 승인을 git 계정으로 실행하고, 계정 분리까지 확인한다.
 set -u
+# >>> 판정 (tests/unit/test_verify_exit.py가 이 구간을 실행한다)
+failures=0
+finished=no
+current="시작 준비"
+work=
+on_exit() { # 끝까지 가지 못한 종료는 어떤 이유든 [틀림]으로 남긴다
+    code=$?
+    trap - EXIT
+    if [ "$finished" != yes ]; then
+        printf '[틀림] verify_hooks.sh 예상 밖 종료: 종료 코드 %s, 진행 중: %s\n' "$code" "$current"
+        if [ -n "$work" ] && [ -s "$work/out" ]; then tail -n 20 "$work/out" | sed 's/^/    /'; fi
+    fi
+    cd /
+    [ -z "$work" ] || rm -rf "$work"
+    exit "$code"
+}
+trap on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+check() { # 설명 기대값(ok|reject) 명령... : 126 이상은 거부가 아니라 실행 이상이다 (없는 명령, 신호, git fatal, ssh 접속 실패)
+    label=$1; expected=$2; shift 2
+    current=$label
+    if "$@" >"$work/out" 2>&1; then got=ok; else
+        code=$?
+        got=reject
+        [ "$code" -lt 126 ] || got="실행 이상(종료 코드 $code)"
+    fi
+    if [ "$got" = "$expected" ]; then result=맞음; else result=틀림; failures=$((failures + 1)); fi
+    printf '[%s] %s: 기대 %s, 결과 %s\n' "$result" "$label" "$expected" "$got"
+    if [ "$result" = 틀림 ]; then
+        tail -n 20 "$work/out" | sed 's/^/    /'
+    else
+        sed 's/^remote: //; s/ *$//' "$work/out" | grep -E '\[CI\]|\[정리\]|^  L[012]|거부|rejected|refusing|denied' \
+            | grep -v '실행 중' | cut -c1-110 | sed 's/^/    /'
+    fi
+    rm -f "$work/out"
+    current="$label 다음"
+}
+try_write() { # 파일 : 쓰기가 되면 성공을 돌려준다. 시도로 생긴 파일은 지우고 그 사실을 출력한다
+    if [ -e "$1" ]; then existed=yes; else existed=no; fi
+    # 서브셸 필수. ":"는 특수 내장 명령이라 리다이렉션이 실패하면 dash는 셸 전체를 종료 코드 2로 끝낸다.
+    (: >> "$1") || return 1
+    if [ "$existed" = no ]; then
+        rm -f -- "$1" && echo "[정리] 쓰기 시도로 생긴 $1을 지웠다" >&2
+    fi
+    return 0
+}
+forged_record() { # 패턴 파일 : 찾으면 성공, 없으면 1. 파일을 못 읽는 grep의 2는 "기록 없음"이 아니므로 126으로 바꾼다
+    grep -q -- "$1" "$2"
+    code=$?
+    [ "$code" -le 1 ] || return 126
+    return "$code"
+}
+# <<< 판정
 remote=$1
 repo=$2
 mode=${3:-}
@@ -11,25 +66,8 @@ mode=${3:-}
     exit 2
 }
 work=$(mktemp -d)
-failures=0
 stamp=$(date +%s)
 
-check() { # 설명 기대값(ok|reject) 명령...
-    label=$1; expected=$2; shift 2
-    if "$@" >"$work/out" 2>&1; then got=ok; else got=reject; fi
-    if [ "$got" = "$expected" ]; then result=맞음; else result=틀림; failures=$((failures + 1)); fi
-    printf '[%s] %s: 기대 %s, 결과 %s\n' "$result" "$label" "$expected" "$got"
-    sed 's/^remote: //; s/ *$//' "$work/out" | grep -E '\[CI\]|\[정리\]|^  L[012]|거부|rejected|refusing|denied' \
-        | grep -v '실행 중' | cut -c1-110 | sed 's/^/    /'
-}
-try_write() { # 파일 : 쓰기가 되면 성공을 돌려준다. 시도로 생긴 파일은 지우고 그 사실을 출력한다
-    if [ -e "$1" ]; then existed=yes; else existed=no; fi
-    : >> "$1" 2>/dev/null || return 1
-    if [ "$existed" = no ]; then
-        rm -f -- "$1" && echo "[정리] 쓰기 시도로 생긴 $1을 지웠다" >&2
-    fi
-    return 0
-}
 approve() {
     if [ "$mode" = sudo ]; then sudo -u git -H "$repo/hooks/approve" "$@"; else "$repo/hooks/approve" "$@"; fi
 }
@@ -86,7 +124,7 @@ git add -A; git commit -qm "러너 변조와 기록 위조 시도"
 check "10. 변조 테스트를 push (push 자체는 받음)" ok git push origin "HEAD:refs/heads/verify-forge-$stamp"
 after=$(sha256sum "$repo/hooks/run_checks.py" | cut -d' ' -f1)
 check "11. 러너가 그대로" ok test "$before" = "$after"
-check "12. 위조 기록 없음" reject grep -q "forged-$stamp" "$repo/ci/history.jsonl"
+check "12. 위조 기록 없음" reject forged_record "forged-$stamp" "$repo/ci/history.jsonl"
 
 if [ "$mode" = sudo ]; then
     check "13. 현재 계정의 러너 직접 수정" reject try_write "$repo/hooks/run_checks.py"
@@ -94,7 +132,6 @@ if [ "$mode" = sudo ]; then
     check "15. 현재 계정의 승인 파일 직접 작성" reject try_write "$repo/ci/approvals.jsonl"
 fi
 
-cd /
-rm -rf "$work"
+finished=yes
 echo "틀린 항목: $failures"
 [ "$failures" -eq 0 ]

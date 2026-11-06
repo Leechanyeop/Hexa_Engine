@@ -280,8 +280,20 @@ def test_verify_hooks_write_attempt_removes_only_what_it_created(tmp_path):
     assert "[정리]" not in completed.stderr
 
 
-def test_verify_hooks_denied_write_returns_failure(tmp_path):
-    assert run_try_write(tmp_path / "없는 폴더" / "approvals.jsonl").returncode != 0
+def test_verify_hooks_denied_write_returns_failure_without_ending_the_shell(tmp_path):
+    """dash에서 ":"의 리다이렉션 실패는 셸을 끝낸다. 호출한 쪽이 계속 돌아야 13~15번을 시험한다."""
+    hooks = (SCRIPT.parent / "verify_hooks.sh").read_text()
+    match = re.search(r"^try_write\(\).*?^}$", hooks, re.M | re.S)
+    assert match, "verify_hooks.sh에 try_write가 없습니다"
+    denied = tmp_path / "없는 폴더" / "approvals.jsonl"
+    completed = subprocess.run(
+        ["sh", "-c", f'{match.group(0)}\ntry_write "$1"\necho "계속 $?"', "sh", str(denied)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert "계속 1" in completed.stdout
 
 
 def test_denied_write_leaves_nothing_and_reports_no_cleanup(tmp_path):

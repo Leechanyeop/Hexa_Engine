@@ -34,7 +34,43 @@ cleanup() {
         rm -rf "$(work_of "$role")"
     done
 }
-trap cleanup EXIT
+# >>> 판정 (tests/unit/test_verify_exit.py가 이 구간을 실행한다)
+failures=0
+finished=no
+current="시작 준비"
+on_exit() { # 끝까지 가지 못한 종료는 어떤 이유든 [틀림]으로 남긴다. 임시 파일을 지우기 전에 이유를 출력한다
+    code=$?
+    trap - EXIT
+    if [ "$finished" != yes ]; then
+        printf '[틀림] verify_roles.sh 예상 밖 종료: 종료 코드 %s, 진행 중: %s\n' "$code" "$current"
+        if [ -s "$log" ]; then tail -n 20 "$log" | sed 's/^/    /'; fi
+    fi
+    cleanup
+    exit "$code"
+}
+trap on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+check() { # 설명 기대값(ok|reject) 명령... : 126 이상은 거부가 아니라 실행 이상이다 (없는 명령, 신호, git fatal, ssh 접속 실패)
+    label=$1; expected=$2; shift 2
+    current=$label
+    if "$@" >"$log" 2>&1; then got=ok; else
+        code=$?
+        got=reject
+        [ "$code" -lt 126 ] || got="실행 이상(종료 코드 $code)"
+    fi
+    if [ "$got" = "$expected" ]; then result=맞음; else result=틀림; failures=$((failures + 1)); fi
+    printf '[%s] %s: 기대 %s, 결과 %s\n' "$result" "$label" "$expected" "$got"
+    if [ "$result" = 틀림 ]; then
+        tail -n 20 "$log" | sed 's/^/    /'
+    else
+        sed 's/^remote: //; s/ *$//' "$log" | grep -E '\[CI\]' | cut -c1-110 | sed 's/^/    /'
+    fi
+    rm -f "$log"
+    current="$label 다음"
+}
+# <<< 판정
 
 cp "$script_dir/install.sh" "$script_dir/pre-receive" "$script_dir/post-receive" \
     "$script_dir/approve" "$script_dir/run_checks.py" "$installer/"
@@ -44,14 +80,6 @@ as_git rm "$repo/hooks/post-receive"
 as_git mkdir -p "$repo/ci"
 chmod -R a+rX,go-w "$repo"
 
-failures=0
-check() { # 설명 기대값(ok|reject) 명령...
-    label=$1; expected=$2; shift 2
-    if "$@" >"$log" 2>&1; then got=ok; else got=reject; fi
-    if [ "$got" = "$expected" ]; then result=맞음; else result=틀림; failures=$((failures + 1)); fi
-    printf '[%s] %s: 기대 %s, 결과 %s\n' "$result" "$label" "$expected" "$got"
-    sed 's/^remote: //; s/ *$//' "$log" | grep -E '\[CI\]' | cut -c1-110 | sed 's/^/    /'
-}
 push_as() { # 역할 ref
     as_role "$1" env GIT_SSH_COMMAND="$(ssh_with "$1")" git -C "$(work_of "$1")" push -q "$remote" "HEAD:$2"
 }
@@ -174,5 +202,6 @@ check "review 세션이 impl 키 읽기" reject read_key review impl
 check "agent-impl에서 review 세션 시작" reject wrong_role_session impl review
 check "agent-review에서 impl 세션 시작" reject wrong_role_session review impl
 
+finished=yes
 echo "틀린 항목: $failures"
 [ "$failures" -eq 0 ]

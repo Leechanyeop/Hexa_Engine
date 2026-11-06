@@ -6,6 +6,7 @@
 #   (verify_roles 포함) -> 권한을 일부러 풀어 잡히는지 보는 음성 시험 -> 요약.
 # 네트워크가 필요하다 (uv Python, 테스트 의존성). 음성 시험의 [실패]는 요약의 틀림 수에 넣지 않는다.
 # 읽는 법: 마지막 "== 요약" 구간의 숫자를 본다. 틀림과 실패, "예상 밖 해당 없음"이 모두 0이어야 한다.
+#   요약 없이 끝나면 마지막 줄의 "[틀림] rehearse.sh 예상 밖 종료"가 진행 중이던 구간을 알려 준다.
 #   해당 없음은 통과가 아니라 "대상이 없어 검증하지 않음"이다. 예상 목록은 컨테이너에 Docker와 LXD가
 #   없어서 생기는 항목뿐이고, 이 항목은 호스트 실행에서 따로 확인된다.
 set -eu
@@ -26,6 +27,36 @@ log=/tmp/rehearsal-main.log
 negative_log=/tmp/rehearsal-negative.log
 status_file=/tmp/rehearsal-status
 main_failed=0
+# >>> 단계 실행 (tests/unit/test_verify_exit.py가 이 구간을 실행한다)
+finished=no
+stage="준비"
+on_exit() { # 요약까지 가지 못한 종료는 어떤 이유든 [틀림]으로 남긴다
+    code=$?
+    trap - EXIT
+    [ "$finished" = yes ] || printf '[틀림] rehearse.sh 예상 밖 종료: 종료 코드 %s, 진행 중: %s (요약 없음)\n' "$code" "$stage"
+    exit "$code"
+}
+trap on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+section() { stage=$1; echo "== $1"; }
+run_main() { # 설명 명령... : 출력을 보여 주면서 요약용 기록에 남긴다
+    name=$1; shift
+    stage=$name
+    rm -f "$status_file"
+    echo "=== $name" | tee -a "$log"
+    { if "$@" 2>&1; then echo 0 > "$status_file"; else echo $? > "$status_file"; fi; } | tee -a "$log"
+    # 상태 파일이 없으면 단계를 돌리던 셸이 죽은 것이다. 통과로 세지 않는다.
+    code=$(cat "$status_file" 2>/dev/null || echo 125)
+    last=$(tail -n 1 "$log")
+    echo "=== $name 종료 코드: $code" | tee -a "$log"
+    if [ "$code" -ne 0 ]; then
+        main_failed=$((main_failed + 1))
+        printf '[틀림] 단계 실패: %s, 종료 코드 %s, 마지막 출력: %s\n' "$name" "$code" "$last" | tee -a "$log"
+    fi
+}
+# <<< 단계 실행
 : > "$log"
 : > "$negative_log"
 
@@ -35,16 +66,9 @@ setup_agent() { env SUDO_USER="$owner" sh "$work/scripts/ci/setup_agent_account.
 verify_hooks() {
     as_owner sh -c "cd '$work' && sh scripts/ci/verify_hooks.sh git@localhost:hook-test.git /home/git/hook-test.git sudo"
 }
-run_main() { # 설명 명령... : 출력을 보여 주면서 요약용 기록에 남긴다
-    name=$1; shift
-    echo "=== $name" | tee -a "$log"
-    { if "$@" 2>&1; then echo 0 > "$status_file"; else echo $? > "$status_file"; fi; } | tee -a "$log"
-    code=$(cat "$status_file")
-    echo "=== $name 종료 코드: $code" | tee -a "$log"
-    [ "$code" -eq 0 ] || main_failed=$((main_failed + 1))
-}
 expect_stop() { # 설명 기대문구... : 마지막 명령 출력($output)과 종료 코드($code)를 판정한다
     name=$1; shift
+    stage="음성 시험: $name 다음"
     verdict=맞음
     [ "$code" -eq 1 ] || verdict=틀림
     for wanted in "$@"; do
@@ -61,7 +85,7 @@ record_check() { # 설명 조건명령...
     printf '[%s] 음성: %s\n' "$verdict" "$name" | tee -a "$negative_log"
 }
 
-echo "== 준비: sshd, 사용자 계정, 저장소, 시험 대상"
+section "준비: sshd, 사용자 계정, 저장소, 시험 대상"
 mkdir -p /run/sshd
 ssh-keygen -A >/dev/null
 /usr/sbin/sshd
@@ -117,7 +141,7 @@ as_owner sh -c "echo '{\"sha\": \"keep\"}' > '$owner_home/git/Haxa_Engine.git/ci
 as_owner install -d -m 700 /tmp/claude-1000 "$owner_home/.local/state" "$owner_home/.local/state/claude-token-manager"
 as_owner sh -c "umask 077; echo 기록 > /tmp/claude-1000/session.log; echo 상태 > '$owner_home/.local/state/claude-token-manager/state.json'"
 
-echo "== 음성 시험: sshd 사전 확인 (설정을 바꾼 채 실행, 아무것도 바뀌지 않아야 한다)"
+section "음성 시험: sshd 사전 확인 (설정을 바꾼 채 실행, 아무것도 바뀌지 않아야 한다)"
 drop_in=/etc/ssh/sshd_config.d/00-rehearsal.conf
 no_git_account() { ! id git >/dev/null 2>&1; }
 echo "AllowUsers nobody" > "$drop_in"
@@ -136,7 +160,7 @@ if [ "$main_failed" -eq 0 ]; then
 fi
 
 if [ "$main_failed" -eq 0 ]; then
-    echo "== 음성 시험: 권한을 풀면 권한 확인이 실패해야 한다"
+    section "음성 시험: 권한을 풀면 권한 확인이 실패해야 한다"
     review_home=/home/agent-review
     review_key=$review_home/.ssh/aos/review_ed25519
     chmod 755 "$review_home" "$review_home/.ssh" "$review_home/.ssh/aos"
@@ -185,6 +209,7 @@ else
     echo "== 본 실행이 실패해 음성 시험을 건너뛴다"
 fi
 
+stage="요약"
 # >>> 요약 (tests/unit/test_rehearsal.py가 이 구간을 실행한다)
 count_lines() { # 정규식 파일
     grep -cE "$1" "$2" || true
@@ -210,6 +235,7 @@ echo "음성 시험: 맞음 $negative_right, 틀림 $negative_wrong"
 echo "해당 없음: 예상 $expected_count, 예상 밖 $unexpected_count"
 [ -z "$absent_expected" ] || printf '%s\n' "$absent_expected" | sed 's/^ */  (예상) /'
 [ -z "$absent_unexpected" ] || printf '%s\n' "$absent_unexpected" | sed 's/^ */  (예상 밖) /'
+finished=yes
 if [ "$wrong" -eq 0 ] && [ "$failed_checks" -eq 0 ] && [ "$main_failed" -eq 0 ] \
     && [ "$negative_wrong" -eq 0 ] && [ "$negative_right" -gt 0 ] && [ "$unexpected_count" -eq 0 ]; then
     echo "판정 조건 충족: 틀림 0, 실패 0, 음성 시험 틀림 0, 예상 밖 해당 없음 0"
