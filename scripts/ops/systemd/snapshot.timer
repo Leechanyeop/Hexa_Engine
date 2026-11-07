@@ -1,0 +1,10 @@
+[Unit]
+Description=HEXAD 운영 스냅샷 10분 주기
+
+[Timer]
+OnCalendar=*:0/10
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,11 @@
+[Unit]
+Description=HEXAD 운영 스냅샷 (읽기 전용, AOS 소유)
+
+[Service]
+Type=oneshot
+# 작업 브랜치를 바꿔도 멈추지 않게 설치된 사본을 실행한다 (install_snapshot.sh가 복사).
+ExecStart=/usr/bin/bash %h/.local/share/hexad-ops/snapshot.sh
+Environment=HEXAD_REPO=%h/HexadSystems/Haxa_Engine
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=60
