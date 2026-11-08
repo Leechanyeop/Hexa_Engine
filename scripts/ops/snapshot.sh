@@ -10,11 +10,12 @@
 #   이 스크립트가 쓰는 곳은 OUT(스냅샷 폴더)과 STATE(작업 폴더) 두 곳뿐이다.
 # - git은 로컬 상태만 읽는다. 원격과 통신하지 않고, GIT_OPTIONAL_LOCKS=0 으로 index도 건드리지 않는다.
 # - 비밀값 파일(.env, accounts.yaml, protected/, ~/.ssh)은 읽지 않는다. 복사 대상은 아래 허용 목록뿐이다.
-# - 출력 전체를 비밀 패턴으로 검사해 걸린 줄을 [REDACTED]로 바꾼다.
+#   문서는 Git이 추적하는 docs/*.md와 루트 CLAUDE.md만 복사한다 (추적 안 되는 옛 사본이 섞이지 않게).
+# - 출력 전체를 비밀 값 모양(단어가 아니라 값)으로 검사해 걸린 줄을 [REDACTED]로 바꾼다.
 # - 실패는 history.log에 한 줄로 남긴다.
 set -u -o pipefail
 
-VERSION=1
+VERSION=2
 REPO=${HEXAD_REPO:-$HOME/HexadSystems/Haxa_Engine}
 OUT=${HEXAD_SNAPSHOT_DIR:-$HOME/hexad_snapshot}
 STATE=${HEXAD_SNAPSHOT_STATE:-$HOME/.cache/hexad_snapshot}
@@ -150,9 +151,11 @@ G=(git -C "$REPO" -c core.quotepath=false)
 } >"$STAGE/aas.txt"
 
 # ---------------------------------------------------------------- docs/
-# 허용 목록: 저장소 docs/*.md 일반 파일만 (심볼릭 링크 제외).
+# 허용 목록: Git이 추적하는 docs/*.md(하위 폴더 제외)의 작업 트리 파일만 (심볼릭 링크 제외).
+# 추적되지 않는 파일(예: 옛 사본)은 같은 폴더에 있어도 복사하지 않는다.
 doc_notes=()
-for f in "$REPO"/docs/*.md; do
+while IFS= read -r -d '' rel; do
+    f=$REPO/$rel
     [ -f "$f" ] && [ ! -L "$f" ] || continue
     name=$(basename "$f")
     size=$(stat -c %s "$f")
@@ -163,7 +166,14 @@ for f in "$REPO"/docs/*.md; do
         cat "$f" >"$STAGE/docs/$name"
         doc_notes+=("$name: 전체")
     fi
-done
+done < <("${G[@]}" ls-files -z -- ':(glob)docs/*.md' 2>/dev/null)
+# 루트 CLAUDE.md (작업 지침 원본). 스냅샷 루트에 둔다.
+if "${G[@]}" ls-files --error-unmatch -- CLAUDE.md >/dev/null 2>&1 && [ -f "$REPO/CLAUDE.md" ] && [ ! -L "$REPO/CLAUDE.md" ]; then
+    cat "$REPO/CLAUDE.md" >"$STAGE/CLAUDE.md"
+    doc_notes+=("CLAUDE.md (루트): 전체")
+else
+    doc_notes+=("CLAUDE.md (루트): 없음 또는 추적 안 됨")
+fi
 
 # ---------------------------------------------------------------- SNAPSHOT.md 값 계산
 branch=$("${G[@]}" branch --show-current 2>/dev/null || echo '?')
@@ -221,7 +231,7 @@ fi
     echo "# HEXAD 서버 스냅샷"
     echo
     echo "- 찍은 시각: $(kst '+%F %T KST') (서버 haxadsystems, 10분 주기, 읽기 전용)"
-    echo "- 세부: system.txt, git.txt, docker.txt, aas.txt, docs/, 실행 이력 history.log"
+    echo "- 세부: system.txt, git.txt, docker.txt, aas.txt, docs/ (Git 추적 문서), CLAUDE.md, 실행 이력 history.log"
     echo
     echo "## 경고"
     if [ ${#warn[@]} -eq 0 ]; then echo "- 없음"; else printf -- '- %s\n' "${warn[@]}"; fi
@@ -249,24 +259,33 @@ fi
 } >"$STAGE/SNAPSHOT.md"
 
 # ---------------------------------------------------------------- 비밀 패턴 검사
-# 걸린 줄은 통째로 [REDACTED]로 바꾼다.
+# 단어(token, secret 등)가 아니라 값의 모양에만 반응한다. 걸린 줄은 통째로 [REDACTED]로 바꾼다.
+# 1. 이름=값 / "이름": "값" 에서 값이 20자 이상이고 무작위로 보이는 것 (글자·숫자가 각 3개 이상, '/'는 2개 이하)
+# 2. sk-… (Anthropic·OpenAI 키 모양, 20자 이상)
+# 3. Telegram 봇 토큰 (숫자 8~10자리:35자)
+# 4. PRIVATE KEY 블록 (BEGIN 줄부터 END 줄까지 전부)
 redacted=$(find "$STAGE" -type f -print0 | xargs -0 perl -i -ne '
     BEGIN { $n = 0 }
-    sub b64 {
+    sub randomish {
+        my $v = shift;
+        my $d = () = $v =~ /\d/g; my $a = () = $v =~ /[A-Za-z]/g; my $sl = () = $v =~ /\//g;
+        return $d >= 3 && $a >= 3 && $sl <= 2;
+    }
+    sub assigned {
         my $l = shift;
-        while ($l =~ /([A-Za-z0-9+\/]{40,}={0,2})/g) {
-            my $s = $1; my $sl = () = $s =~ /\//g;
-            return 1 if $s =~ /\d/ && $s =~ /[a-z]/ && $s =~ /[A-Z]/ && $sl < 3;
+        while ($l =~ /[A-Za-z_][A-Za-z0-9_.-]*["\x27]?\s*[=:]\s*["\x27]?([A-Za-z0-9_+\/=.-]{20,})/g) {
+            return 1 if randomish($1);
         }
         return 0;
     }
-    if (/token|secret|password|passwd|api[_-]?key/i
-        || /PRIVATE KEY/
-        || /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}/
-        || /xox[abposr]-/
-        || /\d{8,}:[A-Za-z0-9_-]{30,}/
-        || /(?<![0-9a-fA-F])[0-9a-fA-F]{32,}(?![0-9a-fA-F])/
-        || b64($_)) { print "[REDACTED]\n"; $n++ } else { print }
+    my $hit = 0;
+    if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/) { $pk = 1 }
+    if ($pk) { $hit = 1; $pk = 0 if /-----END [A-Z0-9 ]*PRIVATE KEY-----/ }
+    elsif (/(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}/
+        || /(?<![0-9])\d{8,10}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])/
+        || assigned($_)) { $hit = 1 }
+    if ($hit) { print "[REDACTED]\n"; $n++ } else { print }
+    $pk = 0 if eof;
     END { print STDERR "$n\n" }' 2>&1 | awk '{s += $1} END {print s + 0}')
 
 # ---------------------------------------------------------------- meta.txt
@@ -297,6 +316,7 @@ done
 for name in system.txt git.txt docker.txt aas.txt meta.txt SNAPSHOT.md; do
     mv -f "$STAGE/$name" "$OUT/$name"
 done
+if [ -f "$STAGE/CLAUDE.md" ]; then mv -f "$STAGE/CLAUDE.md" "$OUT/CLAUDE.md"; else rm -f -- "$OUT/CLAUDE.md"; fi
 
 STATUS=ok
 NOTE="redacted ${redacted}줄, 경고 ${#warn[@]}건"
