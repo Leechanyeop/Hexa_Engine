@@ -45,7 +45,7 @@ Scheduler는 API를 거치지 않고 서비스 계층 안에서 Telegram으로 �
 
 | 컴포넌트 | 역할 | 의존 대상 |
 | --- | --- | --- |
-| Telegram Bot | 명령 입력, 설계 승인, 작업 완료, 알림 수신 | FastAPI |
+| Telegram Bot | 명령 입력, 작업 완료, 알림 수신 (설계 승인은 CLI·API, 공통 approval 서비스 생긴 뒤 그 버튼 — D-019) | FastAPI |
 | FastAPI | 인증, 요청 검증, 라우팅 | 서비스 계층 |
 | AI Pipeline | 설계 초안·검토·반영, 예산 관리 | LLMClient, Context Manager |
 | Roadmap Engine | 승인된 설계를 Phase·Task·의존성으로 변환 | Task Service |
@@ -59,7 +59,7 @@ Scheduler는 API를 거치지 않고 서비스 계층 안에서 Telegram으로 �
 
 1. 사용자가 Telegram `/new`로 목표 입력 → Project 생성(draft).
 2. AI Pipeline이 Context Pack을 받아 설계안을 만들고 `DesignDoc`으로 저장.
-3. Telegram으로 설계 요약과 \[승인\]·\[반려\] 버튼 발송.
+3. Telegram으로 설계 요약 + 승인 방법 안내 발송 (버튼 없음).
 4. 승인 → Roadmap Engine이 Phase·Task·의존성 생성, Context Manager가 요약과 결정 저장.
 5. Obsidian Writer가 Overview·Roadmap·작업 노트 생성.
 6. 다음 날 08:30 Scheduler가 오늘의 작업 발송 → 사용자가 `/done` → 상태 갱신 → Vault 재생성.
@@ -418,7 +418,7 @@ class LLMClient(Protocol):
 2. **Draft (Claude)** — 출력 스키마 `DesignDraft`: 개요(목적, 최종 목표, 환경, 하드웨어, 기술), 단계 목록, 단계별 작업 초안(유형, 추정 시간, 선행 작업, 완료 조건), 가정, 미해결 질문.
 3. **Review (GPT)** — 출력 스키마 `DesignReview`: 이슈 목록(심각도 high · medium · low, 위치, 설명, 제안), 전체 판정 `approve | revise`.
 4. **Revise (Claude)** — high·medium 이슈를 반영한 새 `DesignDraft` + 각 이슈 처리 내역(반영 · 기각 + 이유).
-5. **종료 판정** — 판정이 approve이거나 2라운드에 도달하면 종료. `DesignDoc`(status = draft)으로 저장하고 Telegram으로 승인 요청.
+5. **종료 판정** — 판정이 approve이거나 2라운드에 도달하면 종료. `DesignDoc`(status = draft)으로 저장하고 승인 요청 (Telegram은 요약·승인 방법 안내만, 승인은 CLI·API — D-019).
 6. **사용자 승인** — 승인 시 Roadmap Engine 실행, 반려 시 피드백을 입력으로 Revise부터 다시 실행.
 
 ### 예산과 안전장치
@@ -584,7 +584,7 @@ Telegram 봇은 MVP 1의 주 입력·알림 채널이다. 봇은 API의 얇은 �
 
 ### 인라인 버튼
 
-- 설계안 알림: **\[승인\] \[반려\] \[자세히\]** — 반려를 누르면 피드백 입력을 받는다.
+- 설계안 알림: **\[자세히\]** — 승인·반려는 CLI·API로 한다 (D-019).
 - 오늘의 작업: 작업별 **\[시작\] \[완료\]** 버튼. 완료를 누르면 실제 소요 시간을 묻는다.
 - 상태 변경 결과는 메시지를 수정해 반영하고 새 메시지를 쌓지 않는다.
 
@@ -725,13 +725,13 @@ MVP 1은 6단계로 구현하며, 각 단계는 아래 완료 조건을 모두 �
 
 ### MVP 1-6 Telegram 연동
 
-- [ ] 명령어 9개와 인라인 버튼 (승인·반려, 시작·완료)
+- [ ] 명령어 9개와 인라인 버튼 (시작·완료), 설계안 알림은 \[자세히\]만 — 승인·반려는 CLI·API (D-019)
 - [ ] morning\_brief, evening\_check, deadline\_alert 잡 동작
 - [ ] 허용된 chat\_id 외 메시지 무시
 
 ### MVP 1 완료 판정
 
-- [ ] Telegram `/new`로 목표 입력부터 승인, 로드맵 생성, Obsidian 파일 생성까지 사람 개입은 승인 버튼 한 번
+- [ ] Telegram `/new`로 목표 입력부터 승인, 로드맵 생성, Obsidian 파일 생성까지 사람 개입은 승인 한 번 (CLI·API)
 - [ ] 다음 날 아침 오늘의 작업이 도착하고, `/done`이 Roadmap.md에 반영됨
 - [ ] ROS2 프로젝트를 2주간 실제로 사용하며 문제점을 기록
 
@@ -775,7 +775,7 @@ class Agent(Protocol):
 | 다음 작업 선택, 의존성 확인 | 코드 (Task Service) | 결정적이고 추적 가능해야 함 |
 | 에이전트 배정 | 코드 (작업 유형 → 에이전트 매핑표) | 같은 상황에 같은 결과 |
 | 예산·라운드 제한 | 코드 (budget.py) | 무한 루프 방지 |
-| 사용자 승인 요청 | 코드 (Telegram) | 승인 지점이 고정되어야 함 |
+| 사용자 승인 요청 | 코드 (CLI·API. Telegram은 알림, 공통 approval 서비스 생기면 그 버튼 — D-019) | 승인 지점이 고정되어야 함 |
 | 설계 범위 판단, 조사 필요 여부 | LLM (planner 내부 판단) | 실제 판단이 필요한 부분 |
 | 진행 보고 요약 | LLM | 문장 생성 |
 

@@ -5,6 +5,7 @@
 ## 작업 시작 전
 
 - 작업을 시작하기 전에 `docs/design.md`에서 관련 장을 먼저 읽는다.
+- HEXAD 공통 규칙 `docs/HEXAD_COMMON_RULES.md`와 현재 상태 `docs/HEXAD_STATUS.md`도 읽는다(있으면).
 - 현재 구현 범위는 **MVP 1**이다 (설계 문서 10장 Development Roadmap, 11·12장의 "MVP 1에 추가되는 작업"). 그 밖의 기능은 요청이 없으면 구현하지 않는다.
 - 설계 문서와 다르게 구현해야 할 이유가 생기면 코드를 바꾸기 전에 사용자에게 먼저 묻는다.
 

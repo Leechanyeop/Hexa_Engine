@@ -2,6 +2,17 @@
 
 `docs/design.md`와 다르게 정했거나 설계 문서에 없어 새로 정한 규칙을 적는다. 최신 항목을 위에 둔다. "문서 반영"이 예인 항목은 `docs/design.md`도 함께 고쳤다. "사용자 승인"이 있는 항목만 사용자가 명세로 승인한 규칙이고, 나머지는 구현 쪽 결정이다.
 
+## 2026-11-08
+
+### 설계 승인은 Telegram 버튼이 아니라 CLI·API로 한다 (HEXAD D-019, 승인 창구 C)
+
+- **규칙:** MVP 1의 설계 승인·반려는 API(`POST /designs/{id}/approve`, `/reject`)와 서버 CLI(`aos designs approve <id>`, `aos designs reject <id> --note`)로만 한다. actor는 `local:api`, `local:cli`. Telegram 설계안 알림은 설계 요약과 승인 방법 안내만 보내고, 버튼은 [자세히]만 둔다.
+- **이후:** HEXAD 공통 approval 서비스가 생기면 그 서비스의 버튼으로 승인하고, AOS는 `hexad:approvals:decided`를 구독한다. CLI 승인을 없앨지는 그때 정한다.
+- **구현 시기:** 승인·반려 처리는 MVP 1-4, Telegram 알림 문구는 MVP 1-6.
+- **이유:** 사용자 결정 (HEXAD D-019).
+- **문서 반영:** 예 — `docs/design.md` §1 컴포넌트 표(Telegram Bot), §1 핵심 흐름 3번, §4 실행 단계 5번(종료 판정), §8 인라인 버튼, §10 MVP 1-6 완료 조건, §10 MVP 1 완료 판정, §11 처리 주체 표(사용자 승인 요청)
+- **사용자 승인:** 2026-11-08
+
 ## 2026-11-05
 
 ### LXD 사고: 권한 우회 경로는 실행하지 않고 설정을 읽어 확인한다
