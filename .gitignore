@@ -1,0 +1,49 @@
+# ops/deployed: 시스템 폴더의 코드만 기록한다 (D-025 규칙 B, 판정 11-14 §1)
+/*
+!/.gitignore
+!/deploy_log.jsonl
+!/.deploy_state/
+!/aas/
+!/omniscope/
+!/rtia/
+!/contracts/
+!/macroscope/
+!/hub/
+# 도구 내부 상태 (기록 안 함)
+/.deploy_state/*.inprogress
+/.deploy_state/.lock
+/.deploy_state/review_*
+# 데이터, 바로가기
+/omniscope/data
+/omniscope/data.old/
+**/data/
+**/user_data/rl_b_runs/
+**/user_data/expert/
+**/csv_export/
+# 비밀
+**/.env*
+!**/.env.example
+**/secrets/
+**/*.key
+**/*.pem
+# 모델, 큰 파일, 묶음
+*.zip
+*.joblib
+*.pt
+*.feather
+*.zst
+*.tgz
+*.tar.gz
+# 실행 상태, 로그
+**/live_state/
+**/run/
+**/logs/
+*.log
+/aas/ft_userdata/rl_b/rolling_splits.json
+# 개발 부산물
+**/.venv/
+**/__pycache__/
+*.pyc
+**/.pytest_cache/
+*.sqlite
+*.db
