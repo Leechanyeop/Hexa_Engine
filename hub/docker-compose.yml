@@ -1,0 +1,20 @@
+# 관제판: 127.0.0.1:18900 (판정 11-14 §2). host 네트워크라야 127.0.0.1의 18901·18902를 중계할 수 있다.
+# 읽기 전용: 화면 목록, 운영 스냅샷만 붙인다. .env·키 폴더·도커 소켓은 붙이지 않는다(§5).
+services:
+  hub:
+    build: .
+    image: hexad/hub:1.0
+    container_name: hexad_hub
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    mem_limit: 256m
+    cpus: 0.5
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    environment:
+      HUB_BIND: 127.0.0.1
+      HUB_PORT: "18900"
+    volumes:
+      - ./screens.yaml:/hub/screens.yaml:ro
+      - ${HOME}/hexad_snapshot:/ro/hexad_snapshot:ro

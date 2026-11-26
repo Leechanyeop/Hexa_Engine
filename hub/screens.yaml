@@ -1,0 +1,64 @@
+# HEXAD 관제판 화면 목록 — 한 줄(항목) 추가하면 30초 안에 메뉴·카드가 생긴다. 재시작 불필요.
+# 형식: HEXAD_HUB_STATUS_FORMAT.md · 1번 보고(HEXAD_HUB_TASK.md §2-1, 11-10) 기준
+screens:
+  # ---- 첫 화면 카드 (화면 없음)
+  - id: server
+    name: 서버
+    group: 서버
+    status: { type: snapshot, item: server }
+    lights: { disk_yellow_pct: 80, disk_red_pct: 90 }
+    owner: AOS
+  - id: snapshot
+    name: 운영 스냅샷
+    group: 서버
+    status: { type: snapshot, item: history }
+    lights: { green_within_s: 900, yellow_within_s: 3600 }
+    owner: AOS
+  - id: omniscope
+    name: OMNISCOPE 수집
+    group: OMNISCOPE
+    status: { type: snapshot, item: "container:omniscope_raw" }
+    owner: OMNISCOPE
+  - id: aas_autopilot
+    name: AAS 학습 (autopilot)
+    group: AAS
+    status: { type: snapshot, item: aas }
+    owner: AAS
+  # ---- 화면 (관제판 안에 띄움)
+  - id: aas_monitor
+    name: AAS 공부 현황
+    group: AAS
+    url: http://127.0.0.1:18901
+    open: embed
+    status: { type: health, path: / }
+    owner: AAS
+  - id: aas_live
+    name: AAS 연습 매매
+    group: AAS
+    url: http://127.0.0.1:18902
+    open: embed
+    status: { type: health, path: / }
+    lights: { on_no_response: red }
+    owner: AAS
+  # ---- 새 탭만 (설정을 바꿀 수 있는 화면 — 판정 11-14 §2)
+  - id: portainer
+    name: Portainer (도커 관리)
+    group: 도구
+    url: https://100.108.93.27:9443
+    open: newtab
+    status: { type: health, path: / }
+    owner: 사람
+  - id: syncthing
+    name: Syncthing 관리
+    group: 도구
+    url: http://127.0.0.1:8384
+    open: newtab
+    status: { type: health, path: /rest/noauth/health }
+    owner: AOS
+  - id: open_webui
+    name: Open WebUI (AI 채팅)
+    group: 도구
+    url: http://100.108.93.27:8080
+    open: newtab
+    status: { type: health, path: /health }
+    owner: 사람
