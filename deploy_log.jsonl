@@ -1,1 +1,2 @@
 {"contract_version":2,"ts":"2026-11-26T09:54:38Z","subject_type":"deployment","subject_id":"omniscope","from_state":"","to_state":"deploy/omniscope/baseline-20261126","actor":"local:cli","reason":"adopt","evidence":{"commit":"6d4e961","files":43,"tests":"not_run(adopt)"}}
+{"contract_version":2,"ts":"2026-11-26T09:56:50Z","subject_type":"deployment","subject_id":"hub","from_state":"","to_state":"","actor":"local:cli","reason":"deploy_rejected_secret","evidence":{"bundle_sha256":"06acdd03a20fb804db2c8edbe0b188f656308c742a25be60a86b1028a2499975"}}
