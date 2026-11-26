@@ -1,0 +1,40 @@
+# OMNISCOPE 0단계 원본 수집기 (D-008) — aas/, aas_autopilot과 무관한 별도 컨테이너
+# 실행: ./scripts/raw.sh start   (직접: docker compose -f docker-compose.raw.yml up -d --build)
+name: omniscope_raw
+
+services:
+  omniscope_raw:
+    build:
+      context: .
+      dockerfile: Dockerfile.raw
+    image: hexad/omniscope_raw:0.2
+    container_name: omniscope_raw
+    restart: always
+    network_mode: host            # 열어 두는 포트 없음. 호스트 chronyd(127.0.0.1:323) 조회용
+    user: "${OMNI_UID:-1000}:${OMNI_GID:-1000}"
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config:ro
+    environment:
+      PYTHONUNBUFFERED: "1"
+      TZ: UTC
+    stop_signal: SIGTERM
+    stop_grace_period: 30s        # zstd 프레임 정상 종료 시간
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1500m
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,sys,datetime as d;h=json.load(open('/app/data/raw/_heartbeat.json'));t=d.datetime.fromisoformat(h['updated_at']);sys.exit(0 if (d.datetime.now(d.timezone.utc)-t).total_seconds()<90 else 1)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 60s

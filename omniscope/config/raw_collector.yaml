@@ -1,0 +1,48 @@
+# OMNISCOPE 0단계 원본 수집기 (omniscope_raw) 설정 — 명세 v1.2 §1A
+# 한도 근거: docs/HL_API_NOTES.md (IP당 WS 연결 10, 구독 1000, 보낸 메시지 2000/분, REST 가중치 1200/분)
+hl_market:
+  rest_url: https://api.hyperliquid.xyz/info
+  ws_url: wss://api.hyperliquid.xyz/ws
+  data_root: data/raw
+  coins: all                 # 상장 코인 전부 (isDelisted 제외). 목록이면 그 코인만
+  include_delisted: false
+  asset_ctx_interval_sec: 60 # metaAndAssetCtxs (가중치 20)
+  meta_refresh_sec: 3600     # meta (가중치 20), 새 코인 자동 구독
+  book_summary_interval_sec: 10
+  book_levels: 20
+  coins_per_connection: 50   # 코인당 구독 2개 → 연결당 100
+  max_connections: 8         # 한도 10 중 2개는 다른 프로그램 몫으로 남김
+  no_message_timeout_sec: 60
+  ping_interval_sec: 30
+  subscribe_pause_sec: 0.05
+  flush_interval_sec: 30     # 비정상 종료 시 최대 30초분 손실
+  zstd_level: 3
+  heartbeat_interval_sec: 10
+  clock_check_interval_sec: 21600
+  clock_warn_ms: 100
+
+# 바이낸스 USDⓈ-M metrics 실시간 폴러 (설계안 O-6) — 키 없음, 읽기 전용
+binance_metrics:
+  enabled: true
+  base_url: https://fapi.binance.com
+  symbols: [BTCUSDT, ETHUSDT, SOLUSDT, BNBUSDT, XRPUSDT, DOGEUSDT, ADAUSDT, AVAXUSDT, LINKUSDT, LTCUSDT]
+  period: 5m
+  period_sec: 300
+  delay_after_close_sec: 60   # 봉 닫힌 뒤 60초에 조회
+  limit: 3                    # 최근 3칸 (늦게 올라온 행도 받음)
+  request_pause_sec: 0.1      # 10코인 × 5지표 = 50건/5분 (한도: IP당 5분 1000회)
+  retries: 2
+  http_timeout_sec: 10
+
+# 디스크 보호 (설계안 O-9) — 자동 삭제 없음
+disk_guard:
+  enabled: true
+  interval_sec: 60
+  alert_pct: 80      # 경보
+  book_pct: 90       # 새 호가 요약 저장 중지 (체결·자산 상태는 계속)
+  halt_pct: 95       # 원본 저장 전체 중지
+  resume_margin: 2      # 기준보다 2%p 더 내려가고
+  resume_hold_sec: 600  # 그 상태가 10분 연속이면 한 단계 재개 (설계안 §10-1-1)
+  max_stops_24h: 3      # 24시간 안에 같은 정지 단계 3번째 → 자동 재개 중단, data/run/OMNI_DISK_HOLD (사람이 지워야 재개)
+  watch_paths:
+    system_root: /app/config   # 시스템 디스크(/) — 경보만

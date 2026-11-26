@@ -1,0 +1,6 @@
+data/
+.env
+config/accounts.yaml
+tests/
+**/__pycache__
+.pytest_cache

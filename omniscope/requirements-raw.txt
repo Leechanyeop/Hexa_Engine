@@ -1,0 +1,7 @@
+websockets>=13,<18
+aiohttp>=3.9,<4
+zstandard>=0.22
+pyyaml>=6
+numpy>=1.26
+pandas>=2.1
+pyarrow>=15
