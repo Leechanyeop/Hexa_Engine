@@ -1,0 +1,1 @@
+{"contract_version":2,"ts":"2026-11-26T09:54:38Z","subject_type":"deployment","subject_id":"omniscope","from_state":"","to_state":"deploy/omniscope/baseline-20261126","actor":"local:cli","reason":"adopt","evidence":{"commit":"6d4e961","files":43,"tests":"not_run(adopt)"}}
